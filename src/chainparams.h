@@ -81,8 +81,8 @@ public:
     uint64_t AssumedBlockchainSize() const { return m_assumed_blockchain_size; }
     /** Minimum free space (in GB) needed for data directory when pruned; Does not include prune target*/
     uint64_t AssumedChainStateSize() const { return m_assumed_chain_state_size; }
-    /** Whether it is possible to mine blocks on demand (no retargeting) */
-    bool MineBlocksOnDemand() const { return consensus.fPowNoRetargeting; }
+    /** Whether it is possible to mine blocks on demand (no retargeting, or regtest with -powretarget) */
+    bool MineBlocksOnDemand() const { return consensus.fPowNoRetargeting || m_mine_blocks_on_demand; }
     /** Allow multiple addresses to be selected from the same network group (e.g. 192.168.x.x) */
     bool AllowMultipleAddressesFromGroup() const { return fAllowMultipleAddressesFromGroup; }
     /** Allow nodes with the same address and multiple ports */
@@ -118,6 +118,8 @@ protected:
     CChainParams() {}
 
     Consensus::Params consensus;
+    //! Keeps regtest's mine-on-demand behaviour when -powretarget enables retargeting there.
+    bool m_mine_blocks_on_demand{false};
     CMessageHeader::MessageStartChars pchMessageStart;
     uint16_t nDefaultPort;
     uint64_t nPruneAfterHeight;

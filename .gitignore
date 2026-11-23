@@ -14,6 +14,8 @@ DIFFICULTY_REVIEW.md
 /private-sim/
 # Phantom remediation plan (lists the real masternodes) — untracked by owner 2026-11-23
 PHANTOM_MN_REMEDIATION_PLAN.md
+# Stall-recovery fork plan (attack analysis) — private until the fork is live
+STALL_FORK_PLAN.md
 
 # Key material and signing artefacts — never commit (live-update roles, onion hosting)
 /keys/

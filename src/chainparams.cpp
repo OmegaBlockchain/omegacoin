@@ -195,6 +195,15 @@ public:
         consensus.nPowLWMAHeight = 3200000;
         consensus.nPowLWMAFixHeight = 3200075; // activate immediately after the last known pre-fix mainnet block
         consensus.nLWMAWindow = 60;
+        // Stall-recovery fork (0.21.0): difficulty relief after 20 min without a block, 10 min future limit.
+        // CONSENSUS: hard fork. Estimated 1 Feb 2027. Old peers are disconnected ~25 h earlier.
+        consensus.nPowEmergencyHeight = 3580000;
+        consensus.nPowEmergencyDelay = 20 * 60;
+        consensus.nPowEmergencyStep = 10 * 60;
+        consensus.nMaxFutureBlockTimeEmergency = 10 * 60;
+        consensus.nPowEmergencyEnforcementHeight = 3578500;
+        assert(consensus.nPowEmergencyEnforcementHeight < consensus.nPowEmergencyHeight);
+        assert(consensus.nMaxFutureBlockTimeEmergency < consensus.nPowEmergencyDelay);
         consensus.nRuleChangeActivationThreshold = 1916; // 95% of 2016
         consensus.nMinerConfirmationWindow = 2016; // nPowTargetTimespan / nPowTargetSpacing
         consensus.vDeployments[Consensus::DEPLOYMENT_TESTDUMMY].bit = 28;
@@ -984,6 +993,7 @@ public:
         UpdateBudgetParametersFromArgs(args);
         UpdatePhantomParametersFromArgs(args);
         UpdateLWMAParametersFromArgs(args);
+        UpdateEmergencyParametersFromArgs(args);
 
         // Regtest genesis uses trivial difficulty (0x207fffff, the Bitcoin/Dash regtest
         // standard) instead of the mainnet genesis nBits 0x1e0ffff0. With
@@ -1136,6 +1146,13 @@ public:
         consensus.nPowLWMAFixHeight = nLWMAHeight;
     }
     void UpdateLWMAParametersFromArgs(const ArgsManager& args);
+
+    /**
+     * Stall-recovery relief on regtest (regtest only). -powretarget makes regtest
+     * retarget like mainnet (no fixed difficulty, no min-difficulty rule, no KGW/DGW
+     * history), which relief needs; -powemergencyheight sets the activation height.
+     */
+    void UpdateEmergencyParametersFromArgs(const ArgsManager& args);
 
     /**
      * Allows modifying parameters of the test LLMQ
@@ -1317,6 +1334,26 @@ void CRegTestParams::UpdateLWMAParametersFromArgs(const ArgsManager& args)
     }
     LogPrintf("Setting LWMA activation height to %d\n", nLWMAHeight);
     UpdateLWMAParameters(nLWMAHeight);
+}
+
+void CRegTestParams::UpdateEmergencyParametersFromArgs(const ArgsManager& args)
+{
+    if (args.GetBoolArg("-powretarget", false)) {
+        LogPrintf("Enabling mainnet-style difficulty retargeting on regtest\n");
+        consensus.fPowNoRetargeting = false;
+        consensus.fPowAllowMinDifficultyBlocks = false;
+        consensus.nPowKGWHeight = 0;
+        consensus.nPowDGWHeight = 0;
+        m_mine_blocks_on_demand = true;
+    }
+    if (!args.IsArgSet("-powemergencyheight")) return;
+    int nHeight;
+    const std::string strHeight = args.GetArg("-powemergencyheight", "");
+    if (!ParseInt32(strHeight, &nHeight) || nHeight < 0) {
+        throw std::runtime_error(strprintf("Invalid -powemergencyheight (%s)", strHeight));
+    }
+    LogPrintf("Setting stall-recovery activation height to %d\n", nHeight);
+    consensus.nPowEmergencyHeight = nHeight;
 }
 
 void CRegTestParams::UpdateLLMQTestParametersFromArgs(const ArgsManager& args, const Consensus::LLMQType llmqType)

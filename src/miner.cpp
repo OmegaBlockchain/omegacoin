@@ -54,8 +54,8 @@ int64_t UpdateTime(CBlockHeader* pblock, const Consensus::Params& consensusParam
     if (nOldTime < nNewTime)
         pblock->nTime = nNewTime;
 
-    // Updating time can change work required on testnet:
-    if (consensusParams.fPowAllowMinDifficultyBlocks)
+    // Updating time can change work required on testnet, and with stall-recovery relief:
+    if (consensusParams.fPowAllowMinDifficultyBlocks || IsEmergencyReliefActive(pindexPrev, consensusParams))
         pblock->nBits = GetNextWorkRequired(pindexPrev, pblock, consensusParams);
 
     return nNewTime - nOldTime;

@@ -10,7 +10,8 @@
 #include <stdint.h>
 #include <vector>
 
-static const int64_t DEFAULT_MAX_TIME_ADJUSTMENT = 70 * 60;
+//! Must stay well below the 10 minute future block time limit of the stall-recovery fork.
+static const int64_t DEFAULT_MAX_TIME_ADJUSTMENT = 5 * 60;
 
 class CNetAddr;
 

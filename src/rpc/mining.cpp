@@ -128,6 +128,18 @@ static bool GenerateBlock(ChainstateManager& chainman, CBlock& block, uint64_t& 
     while (max_tries > 0 && block.nNonce < std::numeric_limits<uint32_t>::max() && !CheckProofOfWork(block.GetHash(), block.nBits, chainparams.GetConsensus()) && !ShutdownRequested()) {
         ++block.nNonce;
         --max_tries;
+        if ((block.nNonce & 0xffff) == 0) {
+            LOCK(cs_main);
+            const CBlockIndex* pindexTip = ::ChainActive().Tip();
+            if (pindexTip == nullptr || pindexTip->GetBlockHash() != block.hashPrevBlock) {
+                // A peer extended the chain: stop grinding a stale parent, the caller builds a new template.
+                return true;
+            }
+            // Stall-recovery relief lowers the work required as time passes; take it while grinding.
+            if (IsEmergencyReliefActive(pindexTip, chainparams.GetConsensus())) {
+                UpdateTime(&block, chainparams.GetConsensus(), pindexTip);
+            }
+        }
     }
     if (max_tries == 0 || ShutdownRequested()) {
         return false;

@@ -16,7 +16,9 @@
 //! messages stored and relayed by every node). SMSG is exchanged only with
 //! peers at 70234 or later (MIN_SMSG_PROTO_VERSION); block and transaction
 //! relay is unchanged.
-static const int PROTOCOL_VERSION = 70234;
+//! 70235: stall-recovery fork at block 3,580,000 (difficulty relief after long
+//! block gaps, 10 minute future block time limit). See FORK_3580000_MIN_PROTO_VERSION.
+static const int PROTOCOL_VERSION = 70235;
 
 //! initial proto version, to be increased after version/verack negotiation
 static const int INIT_PROTO_VERSION = 209;
@@ -74,6 +76,11 @@ static const int FORK_3200000_MIN_PROTO_VERSION = 70232;
 //! Bumped so pre-purge nodes (which still report 70232) are disconnected before the purge height,
 //! avoiding a connected-but-conflicting chain split on merkleRootMNList. See nPhantomForkEnforcementHeight.
 static const int FORK_3300000_MIN_PROTO_VERSION = 70233;
+
+//! Minimum protocol version required once the stall-recovery fork enforcement height is reached.
+//! 70234 already exists in builds without the fork rules, so fork-aware nodes report 70235.
+//! See nPowEmergencyEnforcementHeight.
+static const int FORK_3580000_MIN_PROTO_VERSION = 70235;
 
 // Make sure that none of the values above collide with `ADDRV2_FORMAT`.
 

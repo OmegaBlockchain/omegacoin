@@ -3552,8 +3552,15 @@ static bool ContextualCheckBlockHeader(const CBlockHeader& block, CValidationSta
             return state.Invalid(ValidationInvalidReason::BLOCK_INVALID_HEADER, error("%s : incorrect proof of work (DGW pre-fork) - %f %f %f at %d", __func__, abs(n1-n2), n1, n2, nHeight),
                             REJECT_INVALID, "bad-diffbits");
     } else {
-        if (block.nBits != GetNextWorkRequired(pindexPrev, &block, consensusParams))
-            return state.Invalid(ValidationInvalidReason::BLOCK_INVALID_HEADER, false, REJECT_INVALID, "bad-diffbits", strprintf("incorrect proof of work at %d (block.nBits=0x%08x expected=0x%08x prev=%s)", nHeight, block.nBits, GetNextWorkRequired(pindexPrev, &block, consensusParams), pindexPrev->GetBlockHash().ToString()));
+        // Before the stall-recovery fork the range is a single value (nBits must equal it, as before).
+        unsigned int nBitsHard, nBitsEasy;
+        GetNextWorkRequiredRange(pindexPrev, &block, consensusParams, nBitsHard, nBitsEasy);
+        if (!IsPermittedBits(block.nBits, nBitsHard, nBitsEasy)) {
+            if (nBitsHard == nBitsEasy) {
+                return state.Invalid(ValidationInvalidReason::BLOCK_INVALID_HEADER, false, REJECT_INVALID, "bad-diffbits", strprintf("incorrect proof of work at %d (block.nBits=0x%08x expected=0x%08x prev=%s)", nHeight, block.nBits, nBitsHard, pindexPrev->GetBlockHash().ToString()));
+            }
+            return state.Invalid(ValidationInvalidReason::BLOCK_INVALID_HEADER, false, REJECT_INVALID, "bad-diffbits", strprintf("incorrect proof of work at %d (block.nBits=0x%08x permitted=0x%08x..0x%08x prev=%s)", nHeight, block.nBits, nBitsHard, nBitsEasy, pindexPrev->GetBlockHash().ToString()));
+        }
     }
 
     // Check against checkpoints
@@ -3578,8 +3585,9 @@ static bool ContextualCheckBlockHeader(const CBlockHeader& block, CValidationSta
     }
 
     // Check timestamp
-    if (block.GetBlockTime() > nAdjustedTime + MAX_FUTURE_BLOCK_TIME)
-        return state.Invalid(ValidationInvalidReason::BLOCK_TIME_FUTURE, false, REJECT_INVALID, "time-too-new", strprintf("block timestamp too far in the future %d %d", block.GetBlockTime(), nAdjustedTime + 2 * 60 * 60));
+    const int64_t nMaxFutureBlockTime = GetMaxFutureBlockTime(nHeight, consensusParams);
+    if (block.GetBlockTime() > nAdjustedTime + nMaxFutureBlockTime)
+        return state.Invalid(ValidationInvalidReason::BLOCK_TIME_FUTURE, false, REJECT_INVALID, "time-too-new", strprintf("block timestamp too far in the future %d %d", block.GetBlockTime(), nAdjustedTime + nMaxFutureBlockTime));
 
     // check for version 2, 3 and 4 upgrades
     if((block.nVersion < 2 && nHeight >= consensusParams.BIP34Height) ||

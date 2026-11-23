@@ -132,6 +132,18 @@ struct Params {
     int nPowLWMAHeight;
     int nPowLWMAFixHeight = 0; // 0 disables the correction; otherwise apply it starting at this height
     int nLWMAWindow;
+    /** Stall recovery ("emergency relief"), see GetEmergencyTarget in pow.cpp.
+     *  From nPowEmergencyHeight a block stamped more than nPowEmergencyDelay seconds after its
+     *  parent may use a target up to 2^(1 + (delta - delay) / step) times the LWMA target (capped
+     *  at powLimit), and the future block time limit is nMaxFutureBlockTimeEmergency.
+     *  0 disables. Only meaningful together with LWMA (nPowLWMAHeight). */
+    int nPowEmergencyHeight = 0;
+    int64_t nPowEmergencyDelay = 20 * 60;
+    int64_t nPowEmergencyStep = 10 * 60;
+    int64_t nMaxFutureBlockTimeEmergency = 10 * 60;
+    /** Block height at which peers below FORK_3580000_MIN_PROTO_VERSION are disconnected.
+     *  Set below nPowEmergencyHeight so old nodes fall off before the rule can split them. 0 disables. */
+    int nPowEmergencyEnforcementHeight = 0;
     int64_t DifficultyAdjustmentInterval() const { return nPowTargetTimespan / nPowTargetSpacing; }
     /** Time at which paid SMSG becomes active */
     int64_t nPaidSmsgTime = 0;

@@ -252,7 +252,11 @@ unsigned int GetNextWorkRequired(const CBlockIndex* pindexLast, const CBlockHead
     }
 
     if (pindexLast->nHeight + 1 >= params.nPowLWMAHeight) {
-        return LwmaCalculateNextWorkRequired(pindexLast, params);
+        const unsigned int nBitsLwma = LwmaCalculateNextWorkRequired(pindexLast, params);
+        if (IsEmergencyReliefActive(pindexLast, params)) {
+            return GetEmergencyBits(nBitsLwma, pblock->GetBlockTime() - pindexLast->GetBlockTime(), params);
+        }
+        return nBitsLwma;
     }
 
     if (pindexLast->nHeight + 1 < params.nPowDGWHeight) {
@@ -286,6 +290,77 @@ unsigned int CalculateNextWorkRequired(const CBlockIndex* pindexLast, int64_t nF
         bnNew = bnPowLimit;
 
     return bnNew.GetCompact();
+}
+
+bool IsEmergencyReliefActive(const CBlockIndex* pindexLast, const Consensus::Params& params)
+{
+    assert(pindexLast != nullptr);
+    const int nHeight = pindexLast->nHeight + 1;
+    // Mirror the branch order of GetNextWorkRequired: relief only modifies the LWMA path.
+    return params.nPowEmergencyHeight > 0 &&
+           nHeight >= params.nPowEmergencyHeight &&
+           pindexLast->nHeight >= params.nMinimumDifficultyBlocks &&
+           nHeight >= params.nPowKGWHeight &&
+           !params.fPowNoRetargeting &&
+           !params.fPowAllowMinDifficultyBlocks &&
+           nHeight >= params.nPowLWMAHeight;
+}
+
+unsigned int GetEmergencyBits(unsigned int nBitsLwma, int64_t nDelta, const Consensus::Params& params)
+{
+    if (nDelta <= params.nPowEmergencyDelay) return nBitsLwma;
+
+    // nDelta comes from two uint32 timestamps, so the subtraction cannot overflow.
+    const int64_t nStep = std::max<int64_t>(1, params.nPowEmergencyStep);
+    const int64_t nSteps = std::min<int64_t>(256, 1 + (nDelta - params.nPowEmergencyDelay) / nStep);
+
+    const arith_uint256 powLimit = UintToArith256(params.powLimit);
+    arith_uint256 target;
+    target.SetCompact(nBitsLwma);
+    // target << nSteps cannot overflow when target <= powLimit >> nSteps (powLimit < 2^256).
+    if (nSteps >= 256 || target > (powLimit >> (unsigned int)nSteps)) {
+        target = powLimit;
+    } else {
+        target <<= (unsigned int)nSteps;
+    }
+    return target.GetCompact();
+}
+
+void GetNextWorkRequiredRange(const CBlockIndex* pindexLast, const CBlockHeader* pblock, const Consensus::Params& params,
+                              unsigned int& nBitsHard, unsigned int& nBitsEasy)
+{
+    assert(pindexLast != nullptr);
+    assert(pblock != nullptr);
+    if (IsEmergencyReliefActive(pindexLast, params)) {
+        nBitsHard = LwmaCalculateNextWorkRequired(pindexLast, params);
+        nBitsEasy = GetEmergencyBits(nBitsHard, pblock->GetBlockTime() - pindexLast->GetBlockTime(), params);
+    } else {
+        nBitsHard = nBitsEasy = GetNextWorkRequired(pindexLast, pblock, params);
+    }
+}
+
+bool IsPermittedBits(unsigned int nBits, unsigned int nBitsHard, unsigned int nBitsEasy)
+{
+    if (nBits == nBitsHard || nBits == nBitsEasy) return true;
+    if (nBitsHard == nBitsEasy) return false;
+
+    bool fNegative = false, fOverflow = false;
+    arith_uint256 target;
+    target.SetCompact(nBits, &fNegative, &fOverflow);
+    if (fNegative || fOverflow || target == 0 || target.GetCompact() != nBits) return false;
+
+    arith_uint256 hard, easy;
+    hard.SetCompact(nBitsHard);
+    easy.SetCompact(nBitsEasy);
+    return hard <= target && target <= easy;
+}
+
+int64_t GetMaxFutureBlockTime(int nHeight, const Consensus::Params& params)
+{
+    if (params.nPowEmergencyHeight > 0 && nHeight >= params.nPowEmergencyHeight) {
+        return params.nMaxFutureBlockTimeEmergency;
+    }
+    return MAX_FUTURE_BLOCK_TIME;
 }
 
 bool CheckProofOfWork(uint256 hash, unsigned int nBits, const Consensus::Params& params)

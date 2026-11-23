@@ -2612,6 +2612,15 @@ void PeerLogicValidation::ProcessMessage(
                 pfrom.fDisconnect = true;
                 return;
             }
+            // Disconnect peers without the stall-recovery fork rules once its enforcement height is reached
+            const int nEmergencyEnforceHeight = Params().GetConsensus().nPowEmergencyEnforcementHeight;
+            if (nEmergencyEnforceHeight > 0 && ::ChainActive().Height() >= nEmergencyEnforceHeight &&
+                nVersion < FORK_3580000_MIN_PROTO_VERSION) {
+                LogPrint(BCLog::NET, "peer=%d using pre-stall-fork version %i; disconnecting (stall-fork enforcement height %d reached)\n",
+                         pfrom.GetId(), nVersion, nEmergencyEnforceHeight);
+                pfrom.fDisconnect = true;
+                return;
+            }
         }
 
         if (!vRecv.empty())
@@ -4393,6 +4402,20 @@ void PeerLogicValidation::CheckForStaleTipAndEvictPeers(const Consensus::Params 
             if (pnode->nVersion < FORK_3300000_MIN_PROTO_VERSION) {
                 LogPrint(BCLog::NET, "peer=%d using pre-purge version %i; disconnecting (phantom enforcement height %d reached)\n",
                          pnode->GetId(), pnode->nVersion, nPhantomEnforceHeight);
+                pnode->fDisconnect = true;
+            }
+        });
+    }
+
+    // Disconnect any already-connected peers without the stall-recovery fork rules
+    const int nEmergencyEnforceHeight = consensusParams.nPowEmergencyEnforcementHeight;
+    if (nEmergencyEnforceHeight > 0 && ::ChainActive().Height() >= nEmergencyEnforceHeight) {
+        m_connman.ForEachNode([&](CNode* pnode) {
+            AssertLockHeld(cs_main);
+            if (pnode->fDisconnect) return;
+            if (pnode->nVersion < FORK_3580000_MIN_PROTO_VERSION) {
+                LogPrint(BCLog::NET, "peer=%d using pre-stall-fork version %i; disconnecting (stall-fork enforcement height %d reached)\n",
+                         pnode->GetId(), pnode->nVersion, nEmergencyEnforceHeight);
                 pnode->fDisconnect = true;
             }
         });

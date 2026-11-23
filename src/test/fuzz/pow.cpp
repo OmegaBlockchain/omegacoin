@@ -2,6 +2,7 @@
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
+#include <arith_uint256.h>
 #include <chain.h>
 #include <chainparams.h>
 #include <pow.h>
@@ -10,6 +11,7 @@
 #include <test/fuzz/fuzz.h>
 #include <test/fuzz/util.h>
 
+#include <cassert>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -77,5 +79,48 @@ FUZZ_TARGET_INIT(pow, initialize_pow)
                 (void)CheckProofOfWork(*hash, fuzzed_data_provider.ConsumeIntegral<unsigned int>(), consensus_params);
             }
         }
+    }
+}
+
+FUZZ_TARGET_INIT(pow_emergency, initialize_pow)
+{
+    // Stall-recovery relief: invariants for any LWMA-like input and any block gap.
+    FuzzedDataProvider fuzzed_data_provider(buffer.data(), buffer.size());
+    Consensus::Params consensus_params = Params().GetConsensus();
+    consensus_params.nPowEmergencyDelay = fuzzed_data_provider.ConsumeIntegralInRange<int64_t>(0, 1 << 20);
+    consensus_params.nPowEmergencyStep = fuzzed_data_provider.ConsumeIntegralInRange<int64_t>(-10, 1 << 20);
+    const arith_uint256 pow_limit = UintToArith256(consensus_params.powLimit);
+
+    const unsigned int hard_in = fuzzed_data_provider.ConsumeIntegral<unsigned int>();
+    bool negative = false, overflow = false;
+    arith_uint256 hard_target;
+    hard_target.SetCompact(hard_in, &negative, &overflow);
+    if (negative || overflow || hard_target == 0 || hard_target > pow_limit) return;
+    const unsigned int hard = hard_target.GetCompact();
+
+    const int64_t delta = fuzzed_data_provider.ConsumeIntegralInRange<int64_t>(-(int64_t{1} << 32), int64_t{1} << 32);
+    const int64_t later = delta + fuzzed_data_provider.ConsumeIntegralInRange<int64_t>(0, int64_t{1} << 32);
+    const unsigned int easy = GetEmergencyBits(hard, delta, consensus_params);
+    const unsigned int easier = GetEmergencyBits(hard, later, consensus_params);
+
+    arith_uint256 easy_target, easier_target;
+    easy_target.SetCompact(easy);
+    easier_target.SetCompact(easier);
+    assert(hard_target <= easy_target);
+    assert(easy_target <= pow_limit);
+    assert(easy_target <= easier_target);
+    if (delta <= consensus_params.nPowEmergencyDelay) assert(easy == hard);
+    assert(IsPermittedBits(hard, hard, easy));
+    assert(IsPermittedBits(easy, hard, easy));
+
+    // Any other nBits is permitted only if it is canonical and inside the range.
+    const unsigned int candidate = fuzzed_data_provider.ConsumeIntegral<unsigned int>();
+    if (IsPermittedBits(candidate, hard, easy)) {
+        arith_uint256 t;
+        bool n = false, o = false;
+        t.SetCompact(candidate, &n, &o);
+        assert(!n && !o && t != 0);
+        assert(candidate == hard || candidate == easy || t.GetCompact() == candidate);
+        assert(hard_target <= t && t <= easy_target);
     }
 }

@@ -37,10 +37,19 @@
 #include <algorithm>
 #include <utility>
 
+int64_t GetMinimumBlockTime(const CBlockIndex* pindexPrev, const Consensus::Params& consensusParams)
+{
+    int64_t nMinTime = pindexPrev->GetMedianTimePast() + 1;
+    if (pindexPrev->nHeight + 1 >= consensusParams.nPowLWMAHeight) {
+        nMinTime = std::max(nMinTime, pindexPrev->GetBlockTime() + consensusParams.nPowTargetSpacing / 2);
+    }
+    return nMinTime;
+}
+
 int64_t UpdateTime(CBlockHeader* pblock, const Consensus::Params& consensusParams, const CBlockIndex* pindexPrev)
 {
     int64_t nOldTime = pblock->nTime;
-    int64_t nNewTime = std::max(pindexPrev->GetMedianTimePast()+1, GetAdjustedTime());
+    int64_t nNewTime = std::max(GetMinimumBlockTime(pindexPrev, consensusParams), GetAdjustedTime());
 
     if (nOldTime < nNewTime)
         pblock->nTime = nNewTime;

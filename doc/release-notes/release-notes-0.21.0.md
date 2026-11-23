@@ -64,6 +64,17 @@ messages normally. Fixed by using the same clock for both sides of the
 announcement check. Until upgraded, an affected node can push a stuck message
 by reconnecting a peer (`disconnectnode "<peer>"`) or restarting.
 
+### Mining: block templates failed for 30 seconds after every block
+
+Since the LWMA fork (block 3,200,000) a block must be timestamped at least
+30 seconds after its parent. The block template code did not apply that rule,
+so `generatetoaddress` and `getblocktemplate` failed with
+`TestBlockValidity failed: time-too-close` until 30 seconds had passed since
+the previous block. Templates are now stamped no earlier than 30 seconds after
+the parent, and `getblocktemplate` reports that value as `mintime`. Pool
+software should not set a block time below `mintime`. No consensus rule
+changed.
+
 ### Secure messaging hardening
 
 - `smsgimport` rejects a message whose header payload length does not match

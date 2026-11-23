@@ -218,6 +218,13 @@ private:
 
 /** Modify the extranonce in a block */
 void IncrementExtraNonce(CBlock* pblock, const CBlockIndex* pindexPrev, unsigned int& nExtraNonce);
+/**
+ * Earliest timestamp a block built on pindexPrev may carry under the header
+ * time rules in ContextualCheckBlockHeader: later than the median time past,
+ * and from nPowLWMAHeight at least nPowTargetSpacing / 2 after the parent.
+ * Keep in sync with ContextualCheckBlockHeader.
+ */
+int64_t GetMinimumBlockTime(const CBlockIndex* pindexPrev, const Consensus::Params& consensusParams);
 int64_t UpdateTime(CBlockHeader* pblock, const Consensus::Params& consensusParams, const CBlockIndex* pindexPrev);
 
 #endif // BITCOIN_MINER_H

@@ -85,6 +85,7 @@ BASE_SCRIPTS = [
     # Longest test should go first, to favor running tests in parallel
     'feature_dip3_deterministicmns.py', # NOTE: needs dash_hash to pass
     'feature_phantom_purge.py', # NOTE: needs dash_hash to pass
+    'feature_lwma_mintime.py', # NOTE: needs dash_hash to pass
     'feature_llmq_data_recovery.py',
     'feature_fee_estimation.py',
     'wallet_hd.py',

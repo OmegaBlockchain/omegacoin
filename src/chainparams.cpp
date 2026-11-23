@@ -983,6 +983,7 @@ public:
         UpdateDIP8ParametersFromArgs(args);
         UpdateBudgetParametersFromArgs(args);
         UpdatePhantomParametersFromArgs(args);
+        UpdateLWMAParametersFromArgs(args);
 
         // Regtest genesis uses trivial difficulty (0x207fffff, the Bitcoin/Dash regtest
         // standard) instead of the mainnet genesis nBits 0x1e0ffff0. With
@@ -1123,6 +1124,18 @@ public:
         consensus.nPhantomPurgeHeight = nPurgeHeight;
     }
     void UpdatePhantomParametersFromArgs(const ArgsManager& args);
+
+    /**
+     * Allows modifying the LWMA activation height (regtest only). On regtest
+     * fPowNoRetargeting keeps difficulty fixed, so the only effect is the
+     * nPowTargetSpacing / 2 minimum gap between a block and its parent.
+     */
+    void UpdateLWMAParameters(int nLWMAHeight)
+    {
+        consensus.nPowLWMAHeight = nLWMAHeight;
+        consensus.nPowLWMAFixHeight = nLWMAHeight;
+    }
+    void UpdateLWMAParametersFromArgs(const ArgsManager& args);
 
     /**
      * Allows modifying parameters of the test LLMQ
@@ -1292,6 +1305,18 @@ void CRegTestParams::UpdatePhantomParametersFromArgs(const ArgsManager& args)
         LogPrintf("Setting phantom purge height to %d\n", nPurgeHeight);
         UpdatePhantomParameters(nPurgeHeight);
     }
+}
+
+void CRegTestParams::UpdateLWMAParametersFromArgs(const ArgsManager& args)
+{
+    if (!args.IsArgSet("-lwmaheight")) return;
+    int nLWMAHeight;
+    const std::string strHeight = args.GetArg("-lwmaheight", "");
+    if (!ParseInt32(strHeight, &nLWMAHeight) || nLWMAHeight < 0) {
+        throw std::runtime_error(strprintf("Invalid -lwmaheight (%s)", strHeight));
+    }
+    LogPrintf("Setting LWMA activation height to %d\n", nLWMAHeight);
+    UpdateLWMAParameters(nLWMAHeight);
 }
 
 void CRegTestParams::UpdateLLMQTestParametersFromArgs(const ArgsManager& args, const Consensus::LLMQType llmqType)

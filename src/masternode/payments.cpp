@@ -113,6 +113,17 @@ bool IsBlockValueValid(const CSporkManager& sporkManager, CGovernanceManager& go
         return isBlockRewardValueMet;
     }
 
+    // Governance pause (0.21.0): no superblock may pay at this height, whatever SPORK_9
+    // says and whether or not this node has governance data. Applies from
+    // nGovernancePauseHeight only, so historical superblocks stay valid. CONSENSUS.
+    if (consensusParams.IsSuperblockPaused(nBlockHeight)) {
+        if (!isBlockRewardValueMet) {
+            strErrorRet = strprintf("coinbase pays too much at height %d (actual=%d vs limit=%d), exceeded block reward, superblocks are paused",
+                                    nBlockHeight, block.vtx[0]->GetValueOut(), blockReward);
+        }
+        return isBlockRewardValueMet;
+    }
+
     // bail out in case superblock limits were exceeded
     if (!isSuperblockMaxValueMet) {
         strErrorRet = strprintf("coinbase pays too much at height %d (actual=%d vs limit=%d), exceeded superblock max value",
@@ -129,7 +140,7 @@ bool IsBlockValueValid(const CSporkManager& sporkManager, CGovernanceManager& go
 
     // we are synced and possibly on a superblock now
 
-    if (!AreSuperblocksEnabled(sporkManager)) {
+    if (!AreSuperblocksEnabled(sporkManager, nBlockHeight)) {
         // should NOT allow superblocks at all, when superblocks are disabled
         // revert to block reward limits in this case
         LogPrint(BCLog::GOBJECT, "%s -- Superblocks are disabled, no superblocks allowed\n", __func__);
@@ -188,7 +199,7 @@ bool IsBlockPayeeValid(const CSporkManager& sporkManager, CGovernanceManager& go
     // superblocks started
     // SEE IF THIS IS A VALID SUPERBLOCK
 
-    if(AreSuperblocksEnabled(sporkManager)) {
+    if(AreSuperblocksEnabled(sporkManager, nBlockHeight)) {
         if(CSuperblockManager::IsSuperblockTriggered(governanceManager, nBlockHeight)) {
             if(CSuperblockManager::IsValid(governanceManager, txNew, nBlockHeight, blockReward)) {
                 LogPrint(BCLog::GOBJECT, "%s -- Valid superblock at height %d: %s", __func__, nBlockHeight, txNew.ToString()); /* Continued */
@@ -221,7 +232,7 @@ void FillBlockPayments(const CSporkManager& sporkManager, CGovernanceManager& go
 {
     // only create superblocks if spork is enabled AND if superblock is actually triggered
     // (height should be validated inside)
-    if(AreSuperblocksEnabled(sporkManager) && CSuperblockManager::IsSuperblockTriggered(governanceManager, nBlockHeight)) {
+    if(AreSuperblocksEnabled(sporkManager, nBlockHeight) && CSuperblockManager::IsSuperblockTriggered(governanceManager, nBlockHeight)) {
         LogPrint(BCLog::GOBJECT, "%s -- triggered superblock creation at height %d\n", __func__, nBlockHeight);
         CSuperblockManager::GetSuperblockPayments(governanceManager, nBlockHeight, voutSuperblockPaymentsRet);
     }

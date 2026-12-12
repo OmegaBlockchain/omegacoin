@@ -381,6 +381,13 @@ private:
 
 };
 
-bool AreSuperblocksEnabled(const CSporkManager& sporkManager);
+/** Superblocks may pay at nBlockHeight: not in the governance pause and SPORK_9 active. CONSENSUS. */
+bool AreSuperblocksEnabled(const CSporkManager& sporkManager, int nBlockHeight);
+
+/** Governance P2P, sync and RPC are off (0.21.0 mainnet governance pause). Lock free. */
+bool IsGovernanceNetworkPaused();
+
+/** Record the active tip height for IsGovernanceNetworkPaused (called on every tip update). */
+void SetGovernanceTipHeight(int nHeight);
 
 #endif // BITCOIN_GOVERNANCE_GOVERNANCE_H

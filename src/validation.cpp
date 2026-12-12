@@ -46,6 +46,7 @@
 #include <util/validation.h>
 #include <util/system.h>
 #include <validationinterface.h>
+#include <killswitch.h>
 #include <versionbitsinfo.h>
 #include <warnings.h>
 
@@ -494,6 +495,119 @@ static bool CheckInputsFromMempoolAndCache(const CTransaction& tx, CValidationSt
  *                                remove the cache additions if the associated transaction ends
  *                                up being rejected by the mempool.
  */
+/**
+ * Network kill switch, mempool policy only (MEMPOOL_SPECIAL, MEMPOOL_SCRIPT).
+ * Returns the reject reason, or an empty string. Never called from block
+ * validation: blocks containing these transactions stay valid.
+ */
+static std::string KillSwitchMempoolReject(const CTransaction& tx)
+{
+    using namespace killswitch;
+    if (tx.nVersion == 3) {
+        std::optional<Bit> b;
+        switch (tx.nType) {
+        case TRANSACTION_SMSG_ROOM: b = bit::MEMPOOL_SMSG_ROOM; break;
+        case TRANSACTION_PROVIDER_REGISTER: b = bit::MEMPOOL_PROREG; break;
+        case TRANSACTION_PROVIDER_UPDATE_SERVICE: b = bit::MEMPOOL_PROUPSERV; break;
+        case TRANSACTION_PROVIDER_UPDATE_REGISTRAR: b = bit::MEMPOOL_PROUPREG; break;
+        case TRANSACTION_PROVIDER_UPDATE_REVOKE: b = bit::MEMPOOL_PROUPREV; break;
+        case TRANSACTION_MNHF_SIGNAL: b = bit::MEMPOOL_MNHF; break;
+        default: break;
+        }
+        if (b && IsKilled(*b)) return std::string(REJECT_PREFIX) + BitName(*b);
+    }
+    if (IsKilled(bit::MEMPOOL_BIG_TX) && ::GetSerializeSize(tx, PROTOCOL_VERSION) > BIG_TX_KILL_SIZE) {
+        return std::string(REJECT_PREFIX) + BitName(bit::MEMPOOL_BIG_TX);
+    }
+    if (IsKilled(bit::MEMPOOL_LARGE_ELEMENTS)) {
+        // Static check of every push in the relayed scripts. A redeem script is
+        // itself a push, so anything inside it is no larger than it is.
+        auto has_large_push = [](const CScript& script) {
+            CScript::const_iterator pc = script.begin();
+            opcodetype opcode;
+            std::vector<unsigned char> data;
+            while (pc < script.end()) {
+                if (!script.GetOp(pc, opcode, data)) return false; // malformed: left to the normal checks
+                if (data.size() > MAX_SCRIPT_ELEMENT_SIZE) return true;
+            }
+            return false;
+        };
+        for (const CTxIn& txin : tx.vin) {
+            if (has_large_push(txin.scriptSig)) return std::string(REJECT_PREFIX) + BitName(bit::MEMPOOL_LARGE_ELEMENTS);
+        }
+        for (const CTxOut& txout : tx.vout) {
+            if (has_large_push(txout.scriptPubKey)) return std::string(REJECT_PREFIX) + BitName(bit::MEMPOOL_LARGE_ELEMENTS);
+        }
+    }
+    return {};
+}
+
+/**
+ * Network kill switch, MEMPOOL_SCRIPT.large_elements, second part (policy only).
+ * Since 0.21.0 SCRIPT_ENABLE_LARGE_ELEMENTS is not in the standard flags, so the
+ * policy script check already refuses such items and this returns at once; it
+ * applies again if a later release makes the flag standard.
+ * The static check above only sees pushes written in the scripts. With
+ * SCRIPT_ENABLE_LARGE_ELEMENTS, OP_CAT and OP_NUM2BIN can build elements of up
+ * to MAX_SCRIPT_ELEMENT_SIZE_EXTENDED while the script runs. Run after the
+ * policy script check has passed with `flags`: every input is verified again
+ * without SCRIPT_ENABLE_LARGE_ELEMENTS (the flag changes nothing but the element
+ * size limit), so a failure here means an element above 520 bytes. Nothing is
+ * cached. Never called from block validation.
+ */
+static std::string KillSwitchMempoolScriptReject(const CTransaction& tx, const CCoinsViewCache& view, unsigned int flags, PrecomputedTransactionData& txdata) EXCLUSIVE_LOCKS_REQUIRED(cs_main)
+{
+    using namespace killswitch;
+    if ((flags & SCRIPT_ENABLE_LARGE_ELEMENTS) == 0 || !IsKilled(bit::MEMPOOL_LARGE_ELEMENTS)) return {};
+    const unsigned int small_flags = flags & ~SCRIPT_ENABLE_LARGE_ELEMENTS;
+    if (!txdata.m_ready) txdata.Init(tx, {}); // CheckInputs leaves it unset on a script cache hit
+    for (unsigned int i = 0; i < tx.vin.size(); ++i) {
+        const Coin& coin = view.AccessCoin(tx.vin[i].prevout);
+        if (coin.IsSpent()) return {}; // cannot happen after CheckInputs; left to the normal checks
+        ScriptError serror = SCRIPT_ERR_OK;
+        if (!VerifyScript(tx.vin[i].scriptSig, coin.out.scriptPubKey, small_flags,
+                          CachingTransactionSignatureChecker(&tx, i, coin.out.nValue, txdata, /* storeIn = */ false), &serror)) {
+            return std::string(REJECT_PREFIX) + BitName(bit::MEMPOOL_LARGE_ELEMENTS);
+        }
+    }
+    return {};
+}
+
+size_t RemoveKilledFromMempool(CTxMemPool& pool, MempoolKillScan& scan)
+{
+    using namespace killswitch;
+    static constexpr std::array<Group, 2> groups{Group::MEMPOOL_SPECIAL, Group::MEMPOOL_SCRIPT};
+    static_assert(std::tuple_size<decltype(MempoolKillScan::killed)>::value == groups.size());
+    MempoolKillScan now;
+    bool any_killed = false;
+    bool due = false;
+    for (size_t i = 0; i < groups.size(); ++i) {
+        // Lift count before the bits: a lift in between costs one extra walk, never a missed one.
+        now.lift_seq[i] = LastLift(groups[i]).seq;
+        for (const BitDef& bd : GetGroupDefs()[GroupIndex(groups[i])].bits) {
+            if (bd.index < MASK_BITS && IsKilled(Bit{groups[i], bd.index})) now.killed[i] |= uint64_t{1} << bd.index;
+        }
+        any_killed |= now.killed[i] != 0;
+        due |= (now.killed[i] & ~scan.killed[i]) != 0 || now.lift_seq[i] != scan.lift_seq[i];
+    }
+    // Recorded before the walk, which reads the kill state again: a bit engaged
+    // meanwhile is not in `now`, so the next call walks again.
+    scan = now;
+    if (!any_killed || !due) return 0;
+    LOCK2(cs_main, pool.cs);
+    std::vector<CTransactionRef> killed;
+    for (const auto& entry : pool.mapTx) {
+        if (!KillSwitchMempoolReject(entry.GetTx()).empty()) killed.push_back(entry.GetSharedTx());
+    }
+    for (const auto& tx : killed) {
+        pool.removeRecursive(*tx, MemPoolRemovalReason::MANUAL);
+    }
+    if (!killed.empty()) {
+        LogPrintf("killswitch: removed %u mempool transaction(s) refused by a mempool kill (and their descendants)\n", killed.size());
+    }
+    return killed.size();
+}
+
 static bool AcceptToMemoryPoolWorker(const CChainParams& chainparams, CTxMemPool& pool, CValidationState& state, const CTransactionRef& ptx,
                                      bool* pfMissingInputs, int64_t nAcceptTime, bool bypass_limits,
                                      const CAmount& nAbsurdFee, std::vector<COutPoint>& coins_to_uncache, bool test_accept) EXCLUSIVE_LOCKS_REQUIRED(cs_main)
@@ -526,6 +640,11 @@ static bool AcceptToMemoryPoolWorker(const CChainParams& chainparams, CTxMemPool
     std::string reason;
     if (fRequireStandard && !IsStandardTx(tx, reason))
         return state.Invalid(ValidationInvalidReason::TX_NOT_STANDARD, false, REJECT_NONSTANDARD, reason);
+
+    // Network kill switch (policy only; TX_NOT_STANDARD is never punished).
+    if (const std::string kill_reason = KillSwitchMempoolReject(tx); !kill_reason.empty()) {
+        return state.Invalid(ValidationInvalidReason::TX_NOT_STANDARD, false, REJECT_NONSTANDARD, kill_reason);
+    }
 
     // Do not work on transactions that are too small.
     // A transaction with 1 empty scriptSig input and 1 P2SH output has size of 83 bytes.
@@ -715,6 +834,11 @@ static bool AcceptToMemoryPoolWorker(const CChainParams& chainparams, CTxMemPool
         if (!CheckInputs(tx, state, view, true, scriptVerifyFlags, true, false, txdata)) {
             assert(IsTransactionReason(state.GetReason()));
             return false; // state filled in by CheckInputs
+        }
+
+        // Network kill switch (policy only; TX_NOT_STANDARD is never punished).
+        if (const std::string kill_reason = KillSwitchMempoolScriptReject(tx, view, scriptVerifyFlags, txdata); !kill_reason.empty()) {
+            return state.Invalid(ValidationInvalidReason::TX_NOT_STANDARD, false, REJECT_NONSTANDARD, kill_reason);
         }
 
         // Check again against the current block tip's script verification
@@ -1367,8 +1491,11 @@ bool CheckInputs(const CTransaction& tx, CValidationState &state, const CCoinsVi
                         // splitting the network between upgraded and
                         // non-upgraded nodes by banning CONSENSUS-failing
                         // data providers.
+                        // SCRIPT_ENABLE_LARGE_ELEMENTS: items over 520 bytes are not standard but
+                        // still valid on older nodes until nLargeElementsEndHeight; a peer relaying
+                        // one must not be punished. In a block this is CONSENSUS (see ConnectBlock).
                         CScriptCheck check2(coin.out, tx, i,
-                                (flags & ~STANDARD_NOT_MANDATORY_VERIFY_FLAGS) | SCRIPT_ENABLE_DIP0020_OPCODES, cacheSigStore, &txdata);
+                                (flags & ~STANDARD_NOT_MANDATORY_VERIFY_FLAGS) | SCRIPT_ENABLE_DIP0020_OPCODES | SCRIPT_ENABLE_LARGE_ELEMENTS, cacheSigStore, &txdata);
                         if (check2())
                             return state.Invalid(ValidationInvalidReason::TX_NOT_STANDARD, false, REJECT_NONSTANDARD, strprintf("non-mandatory-script-verify-flag (%s)", ScriptErrorString(check.GetScriptError())));
                     }
@@ -1747,8 +1874,9 @@ static unsigned int GetBlockScriptFlags(const CBlockIndex* pindex, const Consens
         flags |= SCRIPT_ENABLE_SCHNORR;
     }
 
-    // Start enforcing extended script element size (520 -> 4096 bytes)
-    if (pindex->nHeight >= consensusparams.nLargeElementsHeight) {
+    // Extended script element size (520 -> 4096 bytes) from nLargeElementsHeight,
+    // back to 520 bytes from nLargeElementsEndHeight (0.21.0 soft fork)
+    if (consensusparams.LargeElementsActive(pindex->nHeight)) {
         flags |= SCRIPT_ENABLE_LARGE_ELEMENTS;
     }
 

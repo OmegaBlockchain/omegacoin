@@ -2,21 +2,29 @@
 
 ## Supported Versions
 
-| Version | Supported          |
-| ------- | ------------------ |
-| 0.17    | :white_check_mark: |
-| 0.16    | :white_check_mark: |
-| < 0.16  | :x:                |
+| Version | Supported |
+| ------- | --------- |
+| 0.21.x  | :white_check_mark: |
+| 0.20.x  | Until block 3,578,500 (fork enforcement, about 31 January 2027); upgrade to 0.21.0 |
+| < 0.20  | :x: |
 
 ## Reporting a Vulnerability
 
-To report security issues send an email to security@dash.org (not for support).
+Send security reports by email to **rottenc@protonmail.com** (not for support questions).
 
-The following keys may be used to communicate sensitive information to developers:
+Please do not open a public GitHub issue, pull request or forum post for a vulnerability
+before it is fixed.
 
-| Name | Fingerprint |
-|------|-------------|
-| UdjinM6 | 3F5D 48C9 F002 93CD 365A 3A98 8359 2BD1 400D 58D9 |
-| Pasta | 2959 0362 EC87 8A81 FD3C 202B 5252 7BED ABE8 7984 |
+Include, where you can:
 
-You can import a key by running the following command with that individual’s fingerprint: `gpg --keyserver hkps://keys.openpgp.org --recv-keys "<fingerprint>"` Ensure that you put quotes around fingerprints containing spaces.
+- the affected component (omegad, omega-qt, omegagateway, the Omega app) and version;
+- what an attacker can do, and what they need (network peer, RPC access, a crafted message or transaction);
+- steps or a proof of concept to reproduce it;
+- whether it is already known to others.
+
+Proton Mail encrypts mail between Proton accounts end to end. If you need to send sensitive
+details from another provider, ask for a PGP key in a first message without the details.
+
+When a reported bug is reachable on the live network, a narrow part of the affected feature may
+be switched off with the network kill switch while a fix is prepared, so the fix can follow
+without the bug being exploited in the meantime. See [killswitch.md](killswitch.md).

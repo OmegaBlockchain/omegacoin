@@ -97,6 +97,8 @@ FUZZ_TARGET_INIT(process_message_notfound, initialize_process_message) { fuzz_ta
 FUZZ_TARGET_INIT(process_message_ping, initialize_process_message) { fuzz_target(buffer, "ping"); }
 FUZZ_TARGET_INIT(process_message_pong, initialize_process_message) { fuzz_target(buffer, "pong"); }
 FUZZ_TARGET_INIT(process_message_sendcmpct, initialize_process_message) { fuzz_target(buffer, "sendcmpct"); }
+FUZZ_TARGET_INIT(process_message_spork, initialize_process_message) { fuzz_target(buffer, "spork"); }
+FUZZ_TARGET_INIT(process_message_getsporks, initialize_process_message) { fuzz_target(buffer, "getsporks"); }
 FUZZ_TARGET_INIT(process_message_sendheaders, initialize_process_message) { fuzz_target(buffer, "sendheaders"); }
 FUZZ_TARGET_INIT(process_message_tx, initialize_process_message) { fuzz_target(buffer, "tx"); }
 FUZZ_TARGET_INIT(process_message_verack, initialize_process_message) { fuzz_target(buffer, "verack"); }

@@ -81,6 +81,7 @@
 #include <masternode/utils.h>
 #include <messagesigner.h>
 #include <netfulfilledman.h>
+#include <killswitch.h>
 #include <spork.h>
 #include <walletinitinterface.h>
 
@@ -730,6 +731,8 @@ void SetupServerArgs(NodeContext& node)
 #if HAVE_SYSTEM
     argsman.AddArg("-alertnotify=<cmd>", "Execute command when an alert is raised (%s in cmd is replaced by message)", ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
 #endif
+    // Not inside HAVE_SYSTEM: the operator's overrides must exist on every build.
+    killswitch::AddOptions(argsman);
     argsman.AddArg("-assumevalid=<hex>", strprintf("If this block is in the chain assume that it and its ancestors are valid and potentially skip their script verification (0 to verify all, default: %s, testnet: %s)", defaultChainParams->GetConsensus().defaultAssumeValid.GetHex(), testnetChainParams->GetConsensus().defaultAssumeValid.GetHex()), ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
     argsman.AddArg("-blocksdir=<dir>", "Specify directory to hold blocks subdirectory for *.dat files (default: <datadir>)", ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
 #if HAVE_SYSTEM
@@ -957,12 +960,12 @@ void SetupServerArgs(NodeContext& node)
     argsman.AddArg("-maxsigcachesize=<n>", strprintf("Limit sum of signature cache and script execution cache sizes to <n> MiB (default: %u)", DEFAULT_MAX_SIG_CACHE_SIZE), ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::DEBUG_TEST);
     argsman.AddArg("-maxtipage=<n>", strprintf("Maximum tip age in seconds to consider node in initial block download (default: %u)", DEFAULT_MAX_TIP_AGE), ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::DEBUG_TEST);
     argsman.AddArg("-mocktime=<n>", "Replace actual time with " + UNIX_EPOCH_TIME + "(default: 0)", ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::DEBUG_TEST);
-    argsman.AddArg("-minsporkkeys=<n>", "Overrides minimum spork signers to change spork value. Only useful for regtest and devnet. Using this on mainnet or testnet will ban you.", ArgsManager::ALLOW_ANY, OptionsCategory::DEBUG_TEST);
+    argsman.AddArg("-minsporkkeys=<n>", "Overrides minimum spork signers to change spork value. Only useful for regtest and devnet. Using this on mainnet or testnet will ban you. On mainnet, startup warns.", ArgsManager::ALLOW_ANY, OptionsCategory::DEBUG_TEST);
     argsman.AddArg("-printpriority", strprintf("Log transaction fee per kB when mining blocks (default: %u)", DEFAULT_PRINTPRIORITY), ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::DEBUG_TEST);
     argsman.AddArg("-printtoconsole", "Send trace/debug info to console (default: 1 when no -daemon. To disable logging to file, set -nodebuglogfile)", ArgsManager::ALLOW_ANY, OptionsCategory::DEBUG_TEST);
     argsman.AddArg("-pushversion", "Protocol version to report to other nodes", ArgsManager::ALLOW_ANY, OptionsCategory::DEBUG_TEST);
     argsman.AddArg("-shrinkdebugfile", "Shrink debug.log file on client startup (default: 1 when no -debug)", ArgsManager::ALLOW_ANY, OptionsCategory::DEBUG_TEST);
-    argsman.AddArg("-sporkaddr=<dashaddress>", "Override spork address. Only useful for regtest and devnet. Using this on mainnet or testnet will ban you.", ArgsManager::ALLOW_ANY, OptionsCategory::DEBUG_TEST);
+    argsman.AddArg("-sporkaddr=<dashaddress>", "Override spork address. Only useful for regtest and devnet. Using this on mainnet or testnet will ban you. On mainnet, startup warns.", ArgsManager::ALLOW_ANY, OptionsCategory::DEBUG_TEST);
     argsman.AddArg("-sporkkey=<privatekey>", "Set the private key to be used for signing spork messages.", ArgsManager::ALLOW_ANY | ArgsManager::SENSITIVE, OptionsCategory::DEBUG_TEST);
     argsman.AddArg("-uacomment=<cmt>", "Append comment to the user agent string", ArgsManager::ALLOW_ANY, OptionsCategory::DEBUG_TEST);
 
@@ -2036,6 +2039,17 @@ bool AppInitMain(const CoreContext& context, NodeContext& node, interfaces::Bloc
         }
     }
 
+    ::sporkManager->SetSporkKeyEpoch(Params().SporkKeyEpoch());
+
+    for (const auto& address : Params().RetiredSporkAddresses()) {
+        if (!::sporkManager->SetRetiredSporkAddress(address)) {
+            return InitError(_("Invalid retired spork address"));
+        }
+    }
+
+    if (const std::string warning = killswitch::SporkOverrideWarning(args, Params().NetworkIDString()); !warning.empty()) {
+        InitWarning(Untranslated(warning));
+    }
     int minsporkkeys = args.GetArg("-minsporkkeys", Params().MinSporkKeys());
     if (!::sporkManager->SetMinSporkKeys(minsporkkeys)) {
         return InitError(_("Invalid minimum number of spork signers specified with -minsporkkeys"));
@@ -2045,6 +2059,14 @@ bool AppInitMain(const CoreContext& context, NodeContext& node, interfaces::Bloc
     if (args.IsArgSet("-sporkkey")) { // spork priv key
         if (!::sporkManager->SetPrivKey(args.GetArg("-sporkkey", ""))) {
             return InitError(_("Unable to sign spork message, wrong key?"));
+        }
+    }
+
+    // Network kill switch local overrides (unknown names abort startup).
+    {
+        std::string ks_error;
+        if (!killswitch::InitFromArgs(args, ks_error)) {
+            return InitError(Untranslated(ks_error));
         }
     }
 
@@ -2191,6 +2213,8 @@ bool AppInitMain(const CoreContext& context, NodeContext& node, interfaces::Bloc
     if (!flatdb6.Load(*::sporkManager)) {
         return InitError(strprintf(_("Failed to load sporks cache from %s"), (GetDataDir() / "sporks.dat").string()));
     }
+    // Kill expiry is recomputed from the stored nTimeSigned.
+    killswitch::Refresh();
 
     // ********************************************************* Step 7b: load block chain
 
@@ -2702,16 +2726,30 @@ bool AppInitMain(const CoreContext& context, NodeContext& node, interfaces::Bloc
     node.scheduler->scheduleEvery(std::bind(&CMasternodeSync::DoMaintenance, std::ref(*::masternodeSync)), std::chrono::seconds{1});
     node.scheduler->scheduleEvery(std::bind(&CMasternodeUtils::DoMaintenance, std::ref(*node.connman), std::ref(*::masternodeSync)), std::chrono::minutes{1});
     node.scheduler->scheduleEvery(std::bind(&CDeterministicMNManager::DoMaintenance, std::ref(*deterministicMNManager)), std::chrono::seconds{10});
+    // Sporks and network kill switch: accept held sporks once inside the time
+    // window and their key's pace, apply expiries even where no hook checks the
+    // bit (warnings, Qt banner, -alertnotify, GATEWAY/APP groups), and drop
+    // mempool transactions that a MEMPOOL_* kill now refuses.
+    // The scheduler copies the task, so the scan state is shared, not captured by value.
+    node.scheduler->scheduleEvery([connman = node.connman.get(), mempool = node.mempool.get(),
+                                   mempool_kill_scan = std::make_shared<MempoolKillScan>()] {
+        if (::sporkManager && connman) ::sporkManager->ProcessPendingSporks(*connman);
+        killswitch::RefreshIfExpired();
+        if (mempool) RemoveKilledFromMempool(*mempool, *mempool_kill_scan);
+    }, std::chrono::seconds{30});
 
     if (!fDisableGovernance) {
         node.scheduler->scheduleEvery(std::bind(&CGovernanceManager::DoMaintenance, std::ref(*::governance), std::ref(*node.connman)), std::chrono::minutes{5});
     }
 
     if (fMasternodeMode) {
-        node.scheduler->scheduleEvery(std::bind(&CCoinJoinServer::DoMaintenance, std::ref(*::coinJoinServer)), std::chrono::seconds{1});
+        // 0.21.0: no CoinJoin server where CoinJoin is removed (mainnet).
+        if (!chainparams.CoinJoinDisabled()) {
+            node.scheduler->scheduleEvery(std::bind(&CCoinJoinServer::DoMaintenance, std::ref(*::coinJoinServer)), std::chrono::seconds{1});
+        }
         node.scheduler->scheduleEvery(std::bind(&llmq::CDKGSessionManager::CleanupOldContributions, std::ref(*node.llmq_ctx->qdkgsman)), std::chrono::hours{1});
 #ifdef ENABLE_WALLET
-    } else {
+    } else if (!chainparams.CoinJoinDisabled()) {
         node.scheduler->scheduleEvery(std::bind(&DoCoinJoinMaintenance, std::ref(*node.mempool), std::ref(*node.connman)), std::chrono::seconds{1});
 #endif // ENABLE_WALLET
     }

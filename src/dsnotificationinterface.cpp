@@ -55,6 +55,9 @@ void CDSNotificationInterface::SynchronousUpdatedBlockTip(const CBlockIndex *pin
 
 void CDSNotificationInterface::UpdatedBlockTip(const CBlockIndex *pindexNew, const CBlockIndex *pindexFork, bool fInitialDownload)
 {
+    // Before the early return: a disconnect-only reorg also moves the tip.
+    if (pindexNew) SetGovernanceTipHeight(pindexNew->nHeight);
+
     if (pindexNew == pindexFork) // blocks were disconnected without any new ones
         return;
 

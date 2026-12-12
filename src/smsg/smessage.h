@@ -17,6 +17,8 @@
 #include <validationinterface.h>
 #include <secp256k1.h>
 
+#include <deque>
+
 #include <boost/signals2/signal.hpp>
 
 class CWallet;
@@ -75,6 +77,12 @@ const unsigned int SMSG_THREAD_LOG_GAP = 6;
 
 const unsigned int SMSG_TIME_LEEWAY    = 24;
 const unsigned int SMSG_MAX_BUCKET_TOKENS = 16384;         // most tokens one smsgHave/smsgWant carries, also the per-bucket storage cap
+const unsigned int SMSG_MAX_KILL_DROPPED = 4 * SMSG_MAX_BUCKET_TOKENS; // cap on tokens remembered for a receive kill
+//! After a kill switch lift in SMSG_NET or ROOMS, every bucket is announced to
+//! every peer again this long after the lift, and again at the late delay
+//! (peers lift a little later: spork relay, clock differences for expiry).
+const int64_t SMSG_LIFT_REANNOUNCE_EARLY = 60;      // seconds
+const int64_t SMSG_LIFT_REANNOUNCE_LATE  = 10 * 60; // seconds
 const unsigned int SMSG_TIME_IGNORE    = 90;                // seconds a peer is ignored for if they fail to deliver messages for a smsgWant
 
 
@@ -579,6 +587,36 @@ public:
 
     int Receive(CNode *pfrom, std::vector<uint8_t> &vchData);
 
+    /**
+     * Network kill switch receive kills (SMSG_NET.recv_free, SMSG_NET.recv_paid,
+     * ROOMS.recv_topic) drop messages before they are stored, so this node's
+     * buckets never match its peers' and every sync round would ask for the
+     * same messages again. The dropped messages' tokens are remembered here and
+     * left out of smsgWant while the bit that dropped them is still killed.
+     * Unvalidated peer data: bounded by SMSG_MAX_KILL_DROPPED, only tokens
+     * inside the retention window, cleared once no receive bit is killed.
+     * When full, the oldest remembered token is evicted (insertion order), so
+     * junk sent once cannot keep real messages out; a peer has to keep sending
+     * as much junk as the re-downloads it causes. All require cs_smsg.
+     */
+    enum class KillDropKind : uint8_t { FREE, PAID, TOPIC };
+    struct KillDropEntry {
+        KillDropKind kind;
+        uint64_t seq; //!< insertion number; matches its m_kill_dropped_order entry
+    };
+    //! Kind of a message by its cleartext version (same rule as the receive kill).
+    static KillDropKind KillDropKindOf(const SecureMessage *psmsg);
+    //! Remember a message dropped by a receive kill (evicting the oldest when full). False when out of the window.
+    bool NoteKillDropped(const uint8_t *pHeader, const uint8_t *pPayload, uint32_t nPayload, int64_t now);
+    //! True when token was dropped by a receive kill that is still in force (smsgHave must not want it).
+    //! Forgets the token once its kill is lifted.
+    bool IsWantSuppressedByKill(const SecMsgToken &token);
+    //! Drop expired tokens; forget all once no receive bit is killed.
+    void PruneKillDropped(int64_t now);
+    //! Forget every remembered token.
+    void ClearKillDropped();
+    size_t KillDroppedCount() const { return m_kill_dropped.size(); }
+
     int CheckPurged(const SecureMessage *psmsg, const uint8_t *pPayload);
 
     int StoreUnscanned(const uint8_t *pHeader, const uint8_t *pPayload, uint32_t nPayload);
@@ -647,6 +685,12 @@ public:
     std::vector<SecMsgAddress> addresses;
     std::set<SecMsgPurged> setPurged;
     std::set<int64_t> setPurgedTimestamps;
+    std::map<SecMsgToken, KillDropEntry> m_kill_dropped; // guarded by cs_smsg, see NoteKillDropped
+    //! Insertion order of m_kill_dropped for eviction. Entries whose token was erased
+    //! (lift, prune) are stale (seq mismatch) and skipped; compacted when it grows
+    //! past twice the cap. Guarded by cs_smsg.
+    std::deque<std::pair<uint64_t, SecMsgToken>> m_kill_dropped_order;
+    uint64_t m_kill_dropped_seq{0}; // guarded by cs_smsg
     SecMsgOptions options;
     std::shared_ptr<CWallet> pwallet;
     std::shared_ptr<CWallet> pactive_wallet;
@@ -670,6 +714,19 @@ public:
 protected:
     void UpdatedBlockTip(const CBlockIndex *pindexNew, const CBlockIndex *pindexFork, bool fInitialDownload) override;
 };
+
+/** After a kill switch lift: true when every bucket should be announced to this
+ * peer again (once SMSG_LIFT_REANNOUNCE_EARLY after the lift, once
+ * SMSG_LIFT_REANNOUNCE_LATE after it). lift_seq changes on every lift (0: none
+ * yet). A lift time ahead of now (clock stepped back) counts from now.
+ * Caller holds node.cs_smsg_net. */
+bool TakeLiftReannounce(SecMsgNode &node, uint64_t lift_seq, int64_t lift_time, int64_t now);
+
+/** SMSG_NET.all drops every smsg* message, but the handshake is sent once per
+ * connection. Remember a dropped smsgPing (answered after the lift, as after
+ * IBD) or a dropped smsgPong (our smsgPing is sent again). Other commands and
+ * peers below MIN_SMSG_PROTO_VERSION are ignored. */
+void RememberHandshakeDroppedByKill(CNode *pfrom, const std::string &strCommand);
 
 } // namespace smsg
 

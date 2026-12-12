@@ -1010,10 +1010,23 @@ static UniValue gobject_getcurrentvotes(const JSONRPCRequest& request)
     }.Throw();
 }
 
+static void ThrowIfGovernancePaused()
+{
+    if (IsGovernanceNetworkPaused()) {
+        throw JSONRPCError(RPC_MISC_ERROR, strprintf("governance paused until height %d", Params().GetConsensus().nGovernanceResumeHeight));
+    }
+}
+
 static UniValue gobject(const JSONRPCRequest& request)
 {
     const JSONRPCRequest new_request{request.strMethod == "gobject" ? request.squashed() : request};
     const std::string command{new_request.strMethod};
+
+    // Governance pause (0.21.0 mainnet): write commands are refused. Help still works.
+    if (!request.fHelp && (command == "gobjectprepare" || command == "gobjectsubmit" || command == "gobjectvote-conf" ||
+                           command == "gobjectvote-many" || command == "gobjectvote-alias")) {
+        ThrowIfGovernancePaused();
+    }
 
     if (command == "gobjectcount") {
         return gobject_count(new_request);
@@ -1078,6 +1091,8 @@ static UniValue voteraw(const JSONRPCRequest& request)
         RPCResults{},
         RPCExamples{""}
     }.Check(request);
+
+    ThrowIfGovernancePaused();
 
     uint256 hashMnCollateralTx = ParseHashV(request.params[0], "mn collateral tx hash");
     int nMnCollateralTxIndex = request.params[1].get_int();

@@ -6,6 +6,8 @@
 
 #include <rpc/server.h>
 
+#include <killswitch.h>
+
 #include <chainparams.h>
 #include <rpc/util.h>
 #include <shutdown.h>
@@ -465,6 +467,8 @@ UniValue CRPCTable::execute(const JSONRPCRequest &request) const
     // Find method
     auto it = mapCommands.find(request.strMethod);
     if (it != mapCommands.end()) {
+        // Network kill switch: refused before the handler runs. Help stays available.
+        if (!request.fHelp) killswitch::CheckRpc(request.strMethod, request.params);
         UniValue result;
         for (const auto& command : it->second) {
             if (ExecuteCommand(*command, request, result, &command == &it->second.back(), mapPlatformRestrictions)) {

@@ -14,6 +14,7 @@ static Mutex g_warnings_mutex;
 static std::string strMiscWarning GUARDED_BY(g_warnings_mutex);
 static bool fLargeWorkForkFound GUARDED_BY(g_warnings_mutex) = false;
 static bool fLargeWorkInvalidChainFound GUARDED_BY(g_warnings_mutex) = false;
+static std::string strKillSwitchWarning GUARDED_BY(g_warnings_mutex);
 
 void SetMiscWarning(const std::string& strWarning)
 {
@@ -39,6 +40,12 @@ void SetfLargeWorkInvalidChainFound(bool flag)
     fLargeWorkInvalidChainFound = flag;
 }
 
+void SetKillSwitchWarning(const std::string& strWarning)
+{
+    LOCK(g_warnings_mutex);
+    strKillSwitchWarning = strWarning;
+}
+
 std::string GetWarnings(bool verbose)
 {
     std::string warnings_concise;
@@ -57,6 +64,12 @@ std::string GetWarnings(bool verbose)
     if (strMiscWarning != "") {
         warnings_concise = strMiscWarning;
         warnings_verbose += (warnings_verbose.empty() ? "" : warning_separator) + strMiscWarning;
+    }
+
+    // Network kill switch. Disk/clock and chain fork warnings keep the concise slot.
+    if (!strKillSwitchWarning.empty()) {
+        if (strMiscWarning.empty()) warnings_concise = strKillSwitchWarning;
+        warnings_verbose += (warnings_verbose.empty() ? "" : warning_separator) + strKillSwitchWarning;
     }
 
     if (fLargeWorkForkFound) {

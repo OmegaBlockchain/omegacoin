@@ -6,6 +6,8 @@
 #include <qt/forms/ui_messagingpage.h>
 #include <qt/messagingpage.h>
 
+#include <killswitch.h>
+
 #include <key_io.h>
 #include <qt/clientmodel.h>
 #include <qt/guiutil.h>
@@ -458,7 +460,10 @@ void MessagingPage::updateInboxList()
         }
 
         smsg::MessageData msg;
-        int rv = smsgModule.Decrypt(false, e.stored.addrTo, pHeader, pHeader + smsg::SMSG_HDR_LEN, nPayload, msg, false);
+        // Kill switch: no decrypt; the entry stays "failed" and is retried after the lift.
+        const bool fReadKilled = killswitch::IsKilled(killswitch::bit::SMSG_LOCAL_READ);
+        int rv = fReadKilled ? smsg::SMSG_GENERAL_ERROR
+                             : smsgModule.Decrypt(false, e.stored.addrTo, pHeader, pHeader + smsg::SMSG_HDR_LEN, nPayload, msg, false);
         if (rv == 0) {
             r.sFrom          = QString::fromStdString(msg.sFromAddress);
             r.sTo            = QString::fromLatin1(EncodeDestination(PKHash(e.stored.addrTo)).c_str());
@@ -466,7 +471,7 @@ void MessagingPage::updateInboxList()
             r.timeSent       = msg.timestamp;
             r.fDecryptFailed = false;
         } else {
-            std::string errStr = smsg::GetString(rv);
+            std::string errStr = fReadKilled ? killswitch::KilledMessage(killswitch::bit::SMSG_LOCAL_READ) : smsg::GetString(rv);
             r.sText          = tr("[Decrypt failed: %1]").arg(QString::fromLatin1(errStr.c_str()));
             r.timeSent       = 0;
             r.fDecryptFailed = true;
@@ -629,7 +634,9 @@ void MessagingPage::updateOutboxList()
         }
 
         smsg::MessageData msg;
-        int rv = smsgModule.DecryptOutboxStored(e.stored, msg);
+        // Kill switch: no decrypt; the entry stays "failed" and is retried after the lift.
+        const bool fReadKilled = killswitch::IsKilled(killswitch::bit::SMSG_LOCAL_READ);
+        int rv = fReadKilled ? smsg::SMSG_GENERAL_ERROR : smsgModule.DecryptOutboxStored(e.stored, msg);
         if (rv == 0) {
             r.sFrom          = QString::fromStdString(msg.sFromAddress);
             r.sTo            = QString::fromLatin1(EncodeDestination(PKHash(e.stored.addrTo)).c_str());
@@ -637,7 +644,7 @@ void MessagingPage::updateOutboxList()
             r.timeSent       = msg.timestamp;
             r.fDecryptFailed = false;
         } else {
-            std::string errStr = smsg::GetString(rv);
+            std::string errStr = fReadKilled ? killswitch::KilledMessage(killswitch::bit::SMSG_LOCAL_READ) : smsg::GetString(rv);
             r.sText          = tr("[Decrypt failed: %1]").arg(QString::fromLatin1(errStr.c_str()));
             r.timeSent       = 0;
             r.fDecryptFailed = true;
@@ -952,6 +959,11 @@ void MessagingPage::onSendClicked()
         return;
     }
 
+    if (killswitch::IsKilled(killswitch::bit::SMSG_LOCAL_QT_MESSAGES)) {
+        ui->sendStatusLabel->setText(QString::fromStdString(killswitch::KilledMessage(killswitch::bit::SMSG_LOCAL_QT_MESSAGES)));
+        return;
+    }
+
     QString addrFrom = ui->fromAddressCombo->currentText();
     QString addrTo = ui->toAddressEdit->text();
     QString message = ui->messageEdit->toPlainText();
@@ -1185,6 +1197,10 @@ void MessagingPage::markUnread()
 
 void MessagingPage::deleteSelectedInbox()
 {
+    if (killswitch::IsKilled(killswitch::bit::SMSG_LOCAL_DESTRUCTIVE)) {
+        QMessageBox::warning(this, tr("Delete Message"), QString::fromStdString(killswitch::KilledMessage(killswitch::bit::SMSG_LOCAL_DESTRUCTIVE)));
+        return;
+    }
     int row = ui->inboxTable->currentRow();
     if (row < 0) return;
     QTableWidgetItem* readItem = ui->inboxTable->item(row, INBOX_COL_READ);
@@ -1208,6 +1224,10 @@ void MessagingPage::deleteSelectedInbox()
 
 void MessagingPage::purgeSelectedInbox()
 {
+    if (killswitch::IsKilled(killswitch::bit::SMSG_LOCAL_DESTRUCTIVE)) {
+        QMessageBox::warning(this, tr("Purge Message"), QString::fromStdString(killswitch::KilledMessage(killswitch::bit::SMSG_LOCAL_DESTRUCTIVE)));
+        return;
+    }
     int row = ui->inboxTable->currentRow();
     if (row < 0) return;
     QTableWidgetItem* msgIdItem = ui->inboxTable->item(row, INBOX_COL_MSGID);
@@ -1223,6 +1243,10 @@ void MessagingPage::purgeSelectedInbox()
 
     if (reply != QMessageBox::Yes)
         return;
+    if (killswitch::IsKilled(killswitch::bit::SMSG_LOCAL_DESTRUCTIVE)) { // engaged while the dialog was open
+        QMessageBox::warning(this, tr("Purge Message"), QString::fromStdString(killswitch::KilledMessage(killswitch::bit::SMSG_LOCAL_DESTRUCTIVE)));
+        return;
+    }
 
     std::vector<uint8_t> vMsgId = ParseHex(sMsgId.c_str());
     std::string sError;
@@ -1285,6 +1309,10 @@ void MessagingPage::copyOutboxMessageId()
 
 void MessagingPage::deleteSelectedOutbox()
 {
+    if (killswitch::IsKilled(killswitch::bit::SMSG_LOCAL_DESTRUCTIVE)) {
+        QMessageBox::warning(this, tr("Delete Message"), QString::fromStdString(killswitch::KilledMessage(killswitch::bit::SMSG_LOCAL_DESTRUCTIVE)));
+        return;
+    }
     int row = ui->outboxTable->currentRow();
     if (row < 0) return;
     QTableWidgetItem* sentItem = ui->outboxTable->item(row, OUTBOX_COL_DATE_SENT);
@@ -1770,7 +1798,11 @@ void MessagingPage::updateTrollboxList()
         tc.fPaid = psmsg->IsPaidVersion();
 
         smsg::MessageData msg;
-        int rv = smsgModule.Decrypt(false, e.stored.addrTo, pHeader, pHeader + smsg::SMSG_HDR_LEN, nPayload, msg, false);
+        // Kill switch: no decrypt (failed entries are retried after the lift).
+        const bool fReadKilled = killswitch::IsKilled(killswitch::bit::SMSG_LOCAL_READ) ||
+                                 killswitch::IsKilled(killswitch::bit::TROLLBOX_STORE);
+        int rv = fReadKilled ? smsg::SMSG_GENERAL_ERROR
+                             : smsgModule.Decrypt(false, e.stored.addrTo, pHeader, pHeader + smsg::SMSG_HDR_LEN, nPayload, msg, false);
         if (rv == 0) {
             tc.time          = msg.timestamp;
             tc.from          = QString::fromStdString(msg.sFromAddress);

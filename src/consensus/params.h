@@ -11,6 +11,7 @@
 #include <uint256.h>
 #include <llmq/params.h>
 
+#include <limits>
 #include <map>
 
 namespace Consensus {
@@ -94,6 +95,14 @@ struct Params {
     int nSchnorrHeight;
     /** Block height at which extended script element size (4096 bytes) becomes active */
     int nLargeElementsHeight;
+    /** First block height at which the extended script element size no longer applies: stack
+     *  items are limited to 520 bytes again. CONSENSUS (soft fork). INT_MAX: never ends. */
+    int nLargeElementsEndHeight{std::numeric_limits<int>::max()};
+    /** True when a block at nHeight may use stack items of up to 4096 bytes. */
+    bool LargeElementsActive(int nHeight) const
+    {
+        return nHeight >= nLargeElementsHeight && nHeight < nLargeElementsEndHeight;
+    }
     /** Block height at which SMSG room transactions (type 8) become active */
     int nSmsgRoomHeight;
     /** Block height at which confidential SMSG funding becomes active */
@@ -144,6 +153,27 @@ struct Params {
     /** Block height at which peers below FORK_3580000_MIN_PROTO_VERSION are disconnected.
      *  Set below nPowEmergencyHeight so old nodes fall off before the rule can split them. 0 disables. */
     int nPowEmergencyEnforcementHeight = 0;
+    /** Governance pause (0.21.0). Superblocks cannot pay from nGovernancePauseHeight until the
+     *  first superblock height at least one nSuperblockCycle after nGovernanceResumeHeight,
+     *  whatever SPORK_9 says. Governance P2P and RPC are off while the tip is below
+     *  nGovernanceResumeHeight. Resuming changes block validity, so the release that sets a
+     *  real resume height must be mandatory with peer enforcement before it.
+     *  std::numeric_limits<int>::max() as pause height disables the pause (test networks). */
+    int nGovernancePauseHeight = std::numeric_limits<int>::max();
+    int nGovernanceResumeHeight = 0;
+    /** True when superblocks may not pay at nHeight (governance pause). CONSENSUS. */
+    bool IsSuperblockPaused(int nHeight) const
+    {
+        if (nGovernancePauseHeight == std::numeric_limits<int>::max() || nHeight < nGovernancePauseHeight) return false;
+        // Superblocks resume one full cycle after the resume height (saturating).
+        const int64_t resume = int64_t{nGovernanceResumeHeight} + nSuperblockCycle;
+        return int64_t{nHeight} < resume;
+    }
+    /** True when governance P2P, sync and RPC are off (governance pause configured and not yet resumed). */
+    bool IsGovernanceNetworkPaused(int nTipHeight) const
+    {
+        return nGovernancePauseHeight != std::numeric_limits<int>::max() && nTipHeight < nGovernanceResumeHeight;
+    }
     int64_t DifficultyAdjustmentInterval() const { return nPowTargetTimespan / nPowTargetSpacing; }
     /** Time at which paid SMSG becomes active */
     int64_t nPaidSmsgTime = 0;

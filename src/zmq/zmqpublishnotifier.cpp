@@ -4,6 +4,8 @@
 
 #include <zmq/zmqpublishnotifier.h>
 
+#include <killswitch.h>
+
 #include <chain.h>
 #include <crypto/sha256.h>
 #include <chainparams.h>
@@ -416,6 +418,8 @@ bool CZMQPublishRawRecoveredSigNotifier::NotifyRecoveredSig(const std::shared_pt
 
 bool CZMQPublishHashSmsgNotifier::NotifySmsg(const std::vector<uint8_t>& vchMessage)
 {
+    // Kill switch: skipped, not a notifier failure (returning false would remove it).
+    if (killswitch::IsKilled(killswitch::bit::SMSG_LOCAL_ZMQ_HASH)) return true;
     // Hash the full message (header + payload) and publish the 32-byte hash
     uint256 hash;
     CSHA256().Write(vchMessage.data(), vchMessage.size()).Finalize(hash.begin());
@@ -425,6 +429,8 @@ bool CZMQPublishHashSmsgNotifier::NotifySmsg(const std::vector<uint8_t>& vchMess
 
 bool CZMQPublishRawSmsgNotifier::NotifySmsg(const std::vector<uint8_t>& vchMessage)
 {
+    // Kill switch: skipped, not a notifier failure (returning false would remove it).
+    if (killswitch::IsKilled(killswitch::bit::SMSG_LOCAL_ZMQ_RAW)) return true;
     LogPrint(BCLog::ZMQ, "zmq: Publish rawsmsg (%u bytes)\n", vchMessage.size());
     return SendZmqMessage(MSG_RAWSMSG, vchMessage.data(), vchMessage.size());
 }

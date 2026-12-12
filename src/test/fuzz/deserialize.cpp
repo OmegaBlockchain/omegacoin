@@ -18,6 +18,7 @@
 #include <protocol.h>
 #include <psbt.h>
 #include <script/sign.h>
+#include <spork.h>
 #include <streams.h>
 #include <undo.h>
 #include <version.h>
@@ -275,6 +276,13 @@ FUZZ_TARGET_DESERIALIZE(uint256_deserialize, {
         uint256 u256;
         DeserializeFromFuzzingInput(buffer, u256);
         AssertEqualAfterSerializeDeserialize(u256);
+})
+FUZZ_TARGET_DESERIALIZE(sporkmessage_deserialize, {
+        // The spork P2P message (kill and veto values ride in nValue).
+        CSporkMessage sm;
+        DeserializeFromFuzzingInput(buffer, sm);
+        (void)sm.GetHash();
+        (void)sm.GetSignatureHash();
 })
         // Classes intentionally not covered in this file since their deserialization code is
         // fuzzed elsewhere:

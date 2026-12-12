@@ -26,6 +26,7 @@
 #include <serialize.h>
 #include <spentindex.h>
 
+#include <array>
 #include <atomic>
 #include <map>
 #include <memory>
@@ -235,6 +236,31 @@ void PruneBlockFilesManual(int nManualPruneHeight);
 bool AcceptToMemoryPool(CTxMemPool& pool, CValidationState &state, const CTransactionRef &tx,
                         bool* pfMissingInputs, bool bypass_limits,
                         const CAmount nAbsurdFee, bool test_accept=false) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+
+/**
+ * Kill state of the MEMPOOL_SPECIAL and MEMPOOL_SCRIPT groups at the last
+ * RemoveKilledFromMempool call: the killed named bits and the lift count of
+ * each group (LastLift in killswitch.h). Owned by the single caller; not locked.
+ */
+struct MempoolKillScan {
+    std::array<uint64_t, 2> killed{};
+    std::array<uint64_t, 2> lift_seq{};
+};
+
+/**
+ * Network kill switch (policy only): remove mempool transactions that a live
+ * MEMPOOL_SPECIAL or MEMPOOL_SCRIPT kill would refuse now (static checks only),
+ * with their descendants, so obeying miners stop including them. Returns the
+ * number removed.
+ *
+ * The mempool is walked (under cs_main and pool.cs) only when a bit is killed
+ * that was not killed at the last call, or when either group recorded a lift
+ * since then (a bit lifted and engaged again in between). Otherwise nothing
+ * can be found: AcceptToMemoryPoolWorker is the only way into the mempool and
+ * refuses what a live kill refuses. A new way in that skips that check must
+ * also reset `scan`.
+ */
+size_t RemoveKilledFromMempool(CTxMemPool& pool, MempoolKillScan& scan) LOCKS_EXCLUDED(cs_main);
 
 bool GetUTXOCoin(const COutPoint& outpoint, Coin& coin);
 int GetUTXOHeight(const COutPoint& outpoint);

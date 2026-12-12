@@ -21,6 +21,9 @@
 #include <spork.h>
 #include <validation.h>
 
+#include <atomic>
+#include <limits>
+
 std::unique_ptr<CGovernanceManager> governance;
 
 int nSubmittedFinalBudget;
@@ -95,6 +98,20 @@ bool CGovernanceManager::SerializeVoteForHash(const uint256& nHash, CDataStream&
 void CGovernanceManager::ProcessMessage(CNode& peer, CConnman& connman, std::string_view msg_type, CDataStream& vRecv)
 {
     if (fDisableGovernance) return;
+
+    if (IsGovernanceNetworkPaused()) {
+        // Governance paused: objects and votes are dropped silently (no relay, no ban).
+        // A full sync request gets an empty answer so older peers finish their
+        // governance sync stage at once instead of waiting for the timeout. The
+        // request is not parsed.
+        if (msg_type == NetMsgType::MNGOVERNANCESYNC && !netfulfilledman.HasFulfilledRequest(peer.addr, NetMsgType::MNGOVERNANCESYNC)) {
+            netfulfilledman.AddFulfilledRequest(peer.addr, NetMsgType::MNGOVERNANCESYNC);
+            CNetMsgMaker msgMaker(peer.GetSendVersion());
+            connman.PushMessage(&peer, msgMaker.Make(NetMsgType::SYNCSTATUSCOUNT, MASTERNODE_SYNC_GOVOBJ, 0));
+        }
+        return;
+    }
+
     if (::masternodeSync == nullptr || !::masternodeSync->IsBlockchainSynced()) return;
 
     // ANOTHER USER IS ASKING US TO HELP THEM SYNC GOVERNANCE OBJECT DATA
@@ -1282,7 +1299,24 @@ void CGovernanceManager::RemoveInvalidVotes()
     lastMNListForVotingKeys = std::make_shared<CDeterministicMNList>(curMNList);
 }
 
-bool AreSuperblocksEnabled(const CSporkManager& sporkManager)
+bool AreSuperblocksEnabled(const CSporkManager& sporkManager, int nBlockHeight)
 {
+    // Governance pause: a stolen or mistaken SPORK_9 cannot start superblock payouts.
+    if (Params().GetConsensus().IsSuperblockPaused(nBlockHeight)) return false;
     return sporkManager.IsSporkActive(SPORK_9_SUPERBLOCKS_ENABLED);
+}
+
+// -1 until the first tip update: paused networks start paused.
+static std::atomic<int> g_governance_tip_height{-1};
+
+void SetGovernanceTipHeight(int nHeight)
+{
+    g_governance_tip_height.store(nHeight, std::memory_order_relaxed);
+}
+
+bool IsGovernanceNetworkPaused()
+{
+    const auto& consensus = Params().GetConsensus();
+    if (consensus.nGovernancePauseHeight == std::numeric_limits<int>::max()) return false;
+    return consensus.IsGovernanceNetworkPaused(g_governance_tip_height.load(std::memory_order_relaxed));
 }

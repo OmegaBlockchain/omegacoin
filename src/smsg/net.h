@@ -27,6 +27,10 @@ public:
     bool fEnabled = false;
     uint32_t m_version = 0;
     uint32_t misbehaving = 0;
+    //! Kill switch lift rounds done for this peer (see smsg::TakeLiftReannounce).
+    uint64_t m_lift_seq = 0;
+    int64_t m_lift_time = 0;
+    int m_lift_rounds = 0;
     uint32_t m_num_want_sent = 0;
     uint32_t m_receive_counter = 0;
     uint32_t m_ignored_counter = 0;

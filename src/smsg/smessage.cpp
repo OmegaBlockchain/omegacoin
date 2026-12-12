@@ -75,6 +75,7 @@ Notes:
 #include <xxhash/xxhash.h>
 
 #include <smsg/crypter.h>
+#include <killswitch.h>
 #include <smsg/db.h>
 #include <smsg/msganchor.h>
 #include <util/system.h>
@@ -151,6 +152,7 @@ static void ResetSmsgRuntimeState(CSMSG& module, bool stop_threads)
         module.buckets.clear();
         module.setPurged.clear();
         module.setPurgedTimestamps.clear();
+        module.ClearKillDropped();
     }
 
     if (secp256k1_context_smsg) {
@@ -185,6 +187,99 @@ static void TokenSample(const SecureMessage *psmsg, const uint8_t *pPayload, uin
         .Write(pPayload, nHashed)
         .Finalize(h.begin());
     memcpy(out, h.begin(), 8);
+}
+
+//! Receive kill bit for a message kind (CSMSG::Receive and the smsgHave filter use the same rule).
+static killswitch::Bit KillBitFor(CSMSG::KillDropKind kind)
+{
+    switch (kind) {
+    case CSMSG::KillDropKind::PAID: return killswitch::bit::SMSG_NET_RECV_PAID;
+    case CSMSG::KillDropKind::TOPIC: return killswitch::bit::ROOMS_RECV_TOPIC;
+    case CSMSG::KillDropKind::FREE: break;
+    }
+    return killswitch::bit::SMSG_NET_RECV_FREE;
+}
+
+static bool AnyReceiveKill()
+{
+    return killswitch::IsKilled(killswitch::bit::SMSG_NET_RECV_FREE) ||
+           killswitch::IsKilled(killswitch::bit::SMSG_NET_RECV_PAID) ||
+           killswitch::IsKilled(killswitch::bit::ROOMS_RECV_TOPIC);
+}
+
+CSMSG::KillDropKind CSMSG::KillDropKindOf(const SecureMessage *psmsg)
+{
+    const uint8_t ver = psmsg->version[0];
+    if (ver == 3) return KillDropKind::PAID;
+    if (ver == SMSG_VERSION_TOPIC) return KillDropKind::TOPIC;
+    return KillDropKind::FREE;
+}
+
+bool CSMSG::NoteKillDropped(const uint8_t *pHeader, const uint8_t *pPayload, uint32_t nPayload, int64_t now)
+{
+    AssertLockHeld(cs_smsg);
+    const SecureMessage *psmsg = (const SecureMessage*)pHeader;
+    // Outside the window the peer's smsgHave is refused anyway: nothing to remember.
+    if (psmsg->timestamp < now - (int64_t)SMSG_RETENTION || psmsg->timestamp > now + (int64_t)SMSG_TIME_LEEWAY) {
+        return false;
+    }
+    uint8_t sample[8];
+    TokenSample(psmsg, pPayload, nPayload, sample);
+    const SecMsgToken token(psmsg->timestamp, sample, 8, 0, 0);
+    if (m_kill_dropped.count(token)) return true; // already remembered
+    // Full: evict the oldest remembered token. Every live entry has a matching
+    // order entry, so this loop always frees a slot.
+    while (m_kill_dropped.size() >= SMSG_MAX_KILL_DROPPED && !m_kill_dropped_order.empty()) {
+        const auto [seq, old] = m_kill_dropped_order.front();
+        m_kill_dropped_order.pop_front();
+        const auto it = m_kill_dropped.find(old);
+        if (it != m_kill_dropped.end() && it->second.seq == seq) m_kill_dropped.erase(it);
+    }
+    const uint64_t seq = ++m_kill_dropped_seq;
+    m_kill_dropped.emplace(token, KillDropEntry{KillDropKindOf(psmsg), seq});
+    m_kill_dropped_order.emplace_back(seq, token);
+    if (m_kill_dropped_order.size() > 2 * (size_t)SMSG_MAX_KILL_DROPPED) {
+        // Drop stale order entries (tokens erased by a lift or prune).
+        std::deque<std::pair<uint64_t, SecMsgToken>> live;
+        for (const auto& e : m_kill_dropped_order) {
+            const auto it = m_kill_dropped.find(e.second);
+            if (it != m_kill_dropped.end() && it->second.seq == e.first) live.push_back(e);
+        }
+        m_kill_dropped_order.swap(live);
+    }
+    return true;
+}
+
+void CSMSG::ClearKillDropped()
+{
+    AssertLockHeld(cs_smsg);
+    m_kill_dropped.clear();
+    m_kill_dropped_order.clear();
+}
+
+bool CSMSG::IsWantSuppressedByKill(const SecMsgToken &token)
+{
+    AssertLockHeld(cs_smsg);
+    const auto it = m_kill_dropped.find(token);
+    if (it == m_kill_dropped.end()) return false;
+    if (killswitch::IsKilled(KillBitFor(it->second.kind))) return true;
+    m_kill_dropped.erase(it); // kill lifted: request it normally
+    return false;
+}
+
+void CSMSG::PruneKillDropped(int64_t now)
+{
+    AssertLockHeld(cs_smsg);
+    if (m_kill_dropped.empty()) return;
+    if (!AnyReceiveKill()) {
+        ClearKillDropped();
+        return;
+    }
+    // Ordered by timestamp first: erase everything before the retention cut-off.
+    SecMsgToken cutoff;
+    cutoff.timestamp = now - (int64_t)SMSG_RETENTION;
+    memset(cutoff.sample, 0, sizeof(cutoff.sample));
+    m_kill_dropped.erase(m_kill_dropped.begin(), m_kill_dropped.lower_bound(cutoff));
 }
 
 void SecMsgBucket::hashBucket()
@@ -253,6 +348,10 @@ static int64_t GetAnchorAutoCommitInterval()
 static void MaybeAutoCommitAnchors(const int64_t now)
 {
 #ifdef ENABLE_WALLET
+    // Kill switch: the queue is kept and committed after the lift.
+    if (killswitch::IsKilled(killswitch::bit::ANCHOR_AUTOCOMMIT)) {
+        return;
+    }
     if (!g_msgAnchor.IsLoaded() || g_msgAnchor.HasPreparedBatch()) {
         return;
     }
@@ -414,6 +513,8 @@ void ThreadSecureMsg(const CBlockIndex* pindex)
                     ++it;
                 }
             }
+
+            smsgModule.PruneKillDropped(now);
 
             if (smsgModule.nLastProcessedPurged + SMSGGetSecondsInDay() < now) {
                 if (smsgModule.BuildPurgedSets() != 0) {
@@ -1634,6 +1735,35 @@ void CSMSG::ClearBanned()
     }
 };
 
+bool TakeLiftReannounce(SecMsgNode &node, uint64_t lift_seq, int64_t lift_time, int64_t now)
+{
+    if (lift_seq == 0) return false;
+    if (lift_seq != node.m_lift_seq) {
+        node.m_lift_seq = lift_seq;
+        node.m_lift_time = lift_time;
+        node.m_lift_rounds = 0;
+    }
+    // Clock stepped back (or the lift time is ahead): count from now.
+    if (node.m_lift_time > now) node.m_lift_time = now;
+    const int due = now >= node.m_lift_time + SMSG_LIFT_REANNOUNCE_LATE ? 2 :
+                    now >= node.m_lift_time + SMSG_LIFT_REANNOUNCE_EARLY ? 1 : 0;
+    if (due <= node.m_lift_rounds) return false;
+    node.m_lift_rounds = due;
+    return true;
+}
+
+void RememberHandshakeDroppedByKill(CNode *pfrom, const std::string &strCommand)
+{
+    if (strCommand != "smsgPing" && strCommand != "smsgPong") return;
+    if (pfrom->nVersion < MIN_SMSG_PROTO_VERSION) return;
+    LOCK(pfrom->smsgData.cs_smsg_net);
+    if (strCommand == "smsgPing") {
+        pfrom->smsgData.lastSeen = -1; // as during IBD: SendData sends smsgPing and smsgPong
+    } else if (!pfrom->smsgData.fEnabled && pfrom->smsgData.lastSeen > 0) {
+        pfrom->smsgData.lastSeen = 0; // our smsgPing went unanswered: SendData sends it again
+    }
+}
+
 int CSMSG::ReceiveData(CNode *pfrom, const std::string &strCommand, CDataStream &vRecv)
 {
     /*
@@ -1694,6 +1824,27 @@ int CSMSG::ReceiveData(CNode *pfrom, const std::string &strCommand, CDataStream 
     if (pfrom->nVersion < MIN_SMSG_PROTO_VERSION) {
         LogPrint(BCLog::SMSG, "Peer %d version %d too low for SMSG (minimum %d).\n", pfrom->GetId(), pfrom->nVersion, MIN_SMSG_PROTO_VERSION);
         return SMSG_NO_ERROR;
+    }
+
+    {
+        // Network kill switch, per handler and before parsing. Killed means
+        // silent: no Misbehaving, no reply. smsgPing/smsgPong have no bit of
+        // their own (the handshake needs them); SMSG_NET.all covers them.
+        using namespace killswitch;
+        std::optional<Bit> kill_bit;
+        if (strCommand == "smsgInv") kill_bit = bit::SMSG_NET_INV;
+        else if (strCommand == "smsgShow") kill_bit = bit::SMSG_NET_SHOW;
+        else if (strCommand == "smsgHave") kill_bit = bit::SMSG_NET_HAVE;
+        else if (strCommand == "smsgWant") kill_bit = bit::SMSG_NET_WANT;
+        else if (strCommand == "smsgMsg") kill_bit = bit::SMSG_NET_MSG;
+        else if (strCommand == "smsgMatch") kill_bit = bit::SMSG_NET_MATCH;
+        else if (strCommand == "smsgIgnore" || strCommand == "smsgDisabled") kill_bit = bit::SMSG_NET_PEER_CONTROL;
+        if (IsKilled(bit::SMSG_NET_ALL) || (kill_bit && IsKilled(*kill_bit))) {
+            // ping/pong have no bit of their own: here only through SMSG_NET.all
+            // (killed after net_processing's check).
+            RememberHandshakeDroppedByKill(pfrom, strCommand);
+            return SMSG_NO_ERROR;
+        }
     }
 
     if (strCommand == "smsgInv") {
@@ -2024,6 +2175,10 @@ int CSMSG::ReceiveData(CNode *pfrom, const std::string &strCommand, CDataStream 
 
                 it = tokenSet.find(token);
                 if (it == tokenSet.end()) {
+                    // Dropped by a receive kill still in force: asking again would only repeat the drop.
+                    if (IsWantSuppressedByKill(token)) {
+                        continue;
+                    }
                     int nd = vchDataOut.size();
                     try {
                         vchDataOut.resize(nd + 16);
@@ -2247,6 +2402,19 @@ bool CSMSG::SendData(CNode *pto, bool fSendTrickle)
     //LogPrintf("SecureMsgSendData() %s.\n", pto->GetAddrName());
     int64_t now = GetTime();
 
+    // Kill switch lift: a kill in SMSG_NET or ROOMS may have dropped what was
+    // announced or sent on this connection, and unchanged buckets are never
+    // announced again. Announce every bucket again, as on a new connection.
+    // lastMatched stays 0 until a round goes out (after any ignore period).
+    {
+        const auto net = killswitch::LastLift(killswitch::Group::SMSG_NET);
+        const auto rooms = killswitch::LastLift(killswitch::Group::ROOMS);
+        if (TakeLiftReannounce(pto->smsgData, net.seq + rooms.seq, std::max(net.time, rooms.time), now)) {
+            pto->smsgData.lastMatched = 0;
+            LogPrint(BCLog::SMSG, "%s: kill switch lift, announcing every bucket to peer %d again.\n", __func__, pto->GetId());
+        }
+    }
+
     if (pto->smsgData.lastSeen <= 0) {
         // First contact
         LogPrint(BCLog::SMSG, "%s: New node %s, peer id %u.\n", __func__, pto->GetAddrName(), pto->GetId());
@@ -2266,6 +2434,12 @@ bool CSMSG::SendData(CNode *pto, bool fSendTrickle)
     if (!pto->smsgData.fEnabled
         || now - pto->smsgData.lastSeen < SMSG_SEND_DELAY
         || now < pto->smsgData.ignoreUntil) {
+        return true;
+    }
+
+    // Kill switch: no own bucket announcements (this node becomes a leaf).
+    // The first-contact smsgPing above still goes out, so peers can serve us.
+    if (killswitch::IsKilled(killswitch::bit::SMSG_NET_ANNOUNCE)) {
         return true;
     }
 
@@ -2481,6 +2655,10 @@ bool CSMSG::ScanBlock(const CBlock &block)
     // - scan block for public key addresses
 
     if (!options.fScanIncoming) {
+        return true;
+    }
+    // Kill switch: skip pubkey extraction (local index only; smsgscanchain recovers it).
+    if (killswitch::IsKilled(killswitch::bit::SMSG_LOCAL_BLOCK_SCAN)) {
         return true;
     }
 
@@ -3203,6 +3381,13 @@ int CSMSG::ScanMessage(const uint8_t *pHeader, const uint8_t *pPayload, uint32_t
     const SecureMessage* psmsg_scan = (const SecureMessage*)pHeader;
     bool fIsTopic = (psmsg_scan->version[0] == SMSG_VERSION_TOPIC);
 
+    // Kill switch: no decrypt attempt with topic keys.
+    if (fIsTopic && killswitch::IsKilled(killswitch::bit::ROOMS_TOPIC_SCAN)) {
+        return SMSG_NO_ERROR;
+    }
+    // Kill switch: no decrypt attempt with the public trollbox key.
+    const bool fSkipTrollbox = killswitch::IsKilled(killswitch::bit::TROLLBOX_STORE);
+
     // Pre-parse ephemeral pubkey R once — avoids re-parsing inside every Decrypt attempt
     secp256k1_pubkey R;
     if (!secp256k1_ec_pubkey_parse(secp256k1_context_smsg, &R, psmsg_scan->cpkR, 33)) {
@@ -3247,6 +3432,7 @@ int CSMSG::ScanMessage(const uint8_t *pHeader, const uint8_t *pPayload, uint32_t
             auto &address = p.first;
             auto &key = p.second;
             if (!(key.nFlags & SMK_RECEIVE_ON)) continue;
+            if (fSkipTrollbox && address == trollboxAddress) continue;
             if (!(key.nFlags & SMK_RECEIVE_ANON)) {
                 if (DecryptWithR(false, key.key, address, R, pHeader, pPayload, nPayload, msg) == 0) {
                     if (LogAcceptCategory(BCLog::SMSG)) {
@@ -3344,6 +3530,9 @@ int CSMSG::ScanMessage(const uint8_t *pHeader, const uint8_t *pPayload, uint32_t
         HashMsg(*psmsg, pPayload, nPayload - psmsg->GetPaidTailSize(), hash);
 
         bool fTrollbox = (addressTo == trollboxAddress);
+        if (fTrollbox && fSkipTrollbox) {
+            return SMSG_NO_ERROR;
+        }
         std::string sPrefix(fTrollbox ? "tb" : "im");
         uint8_t chKey[30];
         int64_t timestamp_be = bswap_64(psmsg->timestamp);
@@ -3419,7 +3608,8 @@ int CSMSG::ScanMessage(const uint8_t *pHeader, const uint8_t *pPayload, uint32_t
 #endif
 
         // For topic messages: if the full topic was recovered, write the index entry
-        if (!fExisted && !fTrollbox && psmsg->version[0] == SMSG_VERSION_TOPIC) {
+        if (!fExisted && !fTrollbox && psmsg->version[0] == SMSG_VERSION_TOPIC &&
+            !killswitch::IsKilled(killswitch::bit::ROOMS_TOPIC_INDEX)) {
             if (msg.sTopic.empty()) {
                 // Test-only decrypt was used; do a full decrypt to recover sTopic
                 MessageData topicMsg;
@@ -4109,6 +4299,18 @@ int CSMSG::Receive(CNode *pfrom, std::vector<uint8_t> &vchData)
             break;
         }
 
+        // Kill switch by cleartext version, before Validate (and before the
+        // paid funding lookup). Dropped silently, no Misbehaving. The token is
+        // remembered so smsgHave does not ask for it again while the kill lasts.
+        if (killswitch::IsKilled(KillBitFor(KillDropKindOf(psmsg)))) {
+            {
+                LOCK(cs_smsg);
+                NoteKillDropped(&vchData[n], &vchData[n + SMSG_HDR_LEN], psmsg->nPayload, GetAdjustedTime());
+            }
+            n += SMSG_HDR_LEN + psmsg->nPayload;
+            continue;
+        }
+
         int rv;
         if ((rv = Validate(&vchData[n], &vchData[n + SMSG_HDR_LEN], psmsg->nPayload)) != 0) {
             // Message dropped
@@ -4141,7 +4343,9 @@ int CSMSG::Receive(CNode *pfrom, std::vector<uint8_t> &vchData)
                 break;
             }
 
-            if (ScanMessage(&vchData[n], &vchData[n + SMSG_HDR_LEN], psmsg->nPayload, true) != 0) {
+            // Kill switch: store and relay continue; smsgscanbuckets recovers after the lift.
+            if (!killswitch::IsKilled(killswitch::bit::SMSG_LOCAL_SCAN) &&
+                ScanMessage(&vchData[n], &vchData[n + SMSG_HDR_LEN], psmsg->nPayload, true) != 0) {
                 // message recipient is not this node (or failed)
             }
         } // cs_smsg
@@ -4987,6 +5191,23 @@ int CSMSG::Send(CKeyID &addressFrom, CKeyID &addressTo, std::string &message,
 
     bool fSendAnonymous = (addressFrom.IsNull());
 
+    {
+        // Kill switch. The trollbox has its own bits, so killing direct sends
+        // leaves it alone and the other way round.
+        using namespace killswitch;
+        std::optional<Bit> killed;
+        if (addressTo == trollboxAddress) {
+            if (IsKilled(bit::TROLLBOX_SEND)) killed = bit::TROLLBOX_SEND;
+            else if (fPaid && IsKilled(bit::TROLLBOX_PAID)) killed = bit::TROLLBOX_PAID;
+        } else {
+            if (IsKilled(bit::SMSG_LOCAL_SEND)) killed = bit::SMSG_LOCAL_SEND;
+            else if (fSendAnonymous && IsKilled(bit::SMSG_LOCAL_SEND_ANON)) killed = bit::SMSG_LOCAL_SEND_ANON;
+        }
+        if (killed) {
+            return errorN(SMSG_GENERAL_ERROR, sError, __func__, "%s", KilledMessage(*killed));
+        }
+    }
+
     if (LogAcceptCategory(BCLog::SMSG)) {
         LogPrintf("SecureMsgSend(%s, %s, ...)\n",
             fSendAnonymous ? "anon" : EncodeDestination(PKHash(addressFrom)), EncodeDestination(PKHash(addressTo)));
@@ -5306,6 +5527,9 @@ int CSMSG::HashMsg(const SecureMessage &smsg, const uint8_t *pPayload, uint32_t 
 int CSMSG::FundMsg(SecureMessage &smsg, std::string &sError, bool fTestFee, CAmount *nFee, const uint160 *pPrecomputedMsgId)
 {
 #ifdef ENABLE_WALLET
+    if (killswitch::IsKilled(killswitch::bit::SMSG_LOCAL_PAID_FUND)) {
+        return errorN(SMSG_GENERAL_ERROR, sError, __func__, "%s", killswitch::KilledMessage(killswitch::bit::SMSG_LOCAL_PAID_FUND));
+    }
     auto w = pwallet;
     if (!w) {
         return SMSG_WALLET_UNSET;

@@ -9,6 +9,8 @@
 
 #include <qt/paymentserver.h>
 
+#include <killswitch.h>
+
 #include <qt/bitcoinunits.h>
 #include <qt/guiutil.h>
 #include <qt/optionsmodel.h>
@@ -218,6 +220,12 @@ void PaymentServer::handleURIOrFile(const QString& s)
     if (saveURIs)
     {
         savedPaymentRequests.insert(s);
+        return;
+    }
+
+    if (killswitch::IsKilled(killswitch::bit::QT_URI_HANDLER)) {
+        Q_EMIT message(tr("URI handling"), QString::fromStdString(killswitch::KilledMessage(killswitch::bit::QT_URI_HANDLER)),
+            CClientUIInterface::MSG_ERROR);
         return;
     }
 

@@ -15,6 +15,7 @@
 #include <util/ranges.h>
 #include <util/system.h>
 #include <util/underlying.h>
+#include <version.h>
 #include <versionbitsinfo.h>
 
 #include <arith_uint256.h>
@@ -204,6 +205,16 @@ public:
         consensus.nPowEmergencyEnforcementHeight = 3578500;
         assert(consensus.nPowEmergencyEnforcementHeight < consensus.nPowEmergencyHeight);
         assert(consensus.nMaxFutureBlockTimeEmergency < consensus.nPowEmergencyDelay);
+        // Governance pause (0.21.0): superblocks cannot pay from the stall-recovery fork on, whatever
+        // SPORK_9 says, until a later mandatory release sets a resume height. CONSENSUS.
+        // The pause starts at the fork, not earlier, so historical superblocks stay valid on reindex.
+        consensus.nGovernancePauseHeight = consensus.nPowEmergencyHeight;
+        consensus.nGovernanceResumeHeight = std::numeric_limits<int>::max();
+        // Script items back to 520 bytes (0.21.0) from the stall-recovery fork. CONSENSUS: soft
+        // fork. A mainnet scan (blocks 3,200,000-3,491,698, 2026-12-01) found no item over 520
+        // bytes, and no OP_CAT, OP_NUM2BIN or OP_CHECKDATASIG use, so no past block changes.
+        consensus.nLargeElementsEndHeight = consensus.nPowEmergencyHeight;
+        assert(consensus.nLargeElementsHeight < consensus.nLargeElementsEndHeight);
         consensus.nRuleChangeActivationThreshold = 1916; // 95% of 2016
         consensus.nMinerConfirmationWindow = 2016; // nPowTargetTimespan / nPowTargetSpacing
         consensus.vDeployments[Consensus::DEPLOYMENT_TESTDUMMY].bit = 28;
@@ -358,8 +369,26 @@ public:
         nPoolMaxParticipants = 20;
         nFulfilledRequestExpireTime = 60*60; // fulfilled requests expire in 1 hour
 
-        vSporkAddresses = {"oLDnqdsFSFRZCjcBKsz8xeoYCn7SiateZd"};
-        nMinSporkKeys = 1;
+        // 0.21.0 spork key rotation (SPORK_KILLSWITCH_PLAN.md §3.5): three new equal keys.
+        // Consensus sporks need two of three (nMinSporkKeys = 2). Kill sporks 10100..10199 need any
+        // one key (OR), except freeze bits (wallet spending, ProTx revocation, app wallet/escrow),
+        // which need two. With three keys the veto is active: a key named by both others has no kill
+        // effect (killswitch.h). ORDER MATTERS: veto values name keys by index (0, 1, 2); a rotation
+        // must keep each remaining key at its index.
+        // The keys must sign nothing that reaches 0.20.x nodes: sporks are only relayed to peers
+        // at SPORK_KEYS_V2_PROTO_VERSION or later.
+        // spork1 (index 0) pubkey 02328f8aa00ef6b5b63727b0afa8bd252786cf70fe776f1d3d1eb2a034ae51d95a
+        // spork2 (index 1) pubkey 022d3be48a8a27e4c753956214a647e64c92b374a84dbee7be19ae5058c5aa4fa8
+        // spork3 (index 2) pubkey 031cdc1bff8e2783e8fa3bada972f6c2a66584d5907ec851b846beabd3ab161aa0
+        vSporkAddresses = {"ofqW5u6h6cMkgTADPQM4BeiGXEtfKSq482", "oX431wkdnzGDQSDmvvfZbRVDzyD2oJejJV", "oZdVmQQb7cD3wps1c52kdiFsRedUK2XCC2"};
+        nMinSporkKeys = 2;
+        // Retired: the 0.20.x key. Its sporks are dropped without banning the relaying peer.
+        vRetiredSporkAddresses = {"oLDnqdsFSFRZCjcBKsz8xeoYCn7SiateZd"};
+        nSporkMinPeerProtoVersion = SPORK_KEYS_V2_PROTO_VERSION;
+        // Key-set epoch named by kill switch veto values: bump it with every change to
+        // vSporkAddresses (and in the gateway and app pinned keys).
+        nSporkKeyEpoch = 0;
+        fCoinJoinDisabled = true;
         fBIP9CheckMasternodesUpgraded = true;
 
         checkpointData = {
@@ -424,6 +453,9 @@ public:
         consensus.BRRHeight = std::numeric_limits<int>::max();
         consensus.nSchnorrHeight = 100;
         consensus.nLargeElementsHeight = 100;
+        // Script items back to 520 bytes (0.21.0), as on mainnet. CONSENSUS: soft fork. Ends where it
+        // started, so items over 520 bytes were never valid on testnet (owner decision 2026-12-01).
+        consensus.nLargeElementsEndHeight = consensus.nLargeElementsHeight;
         consensus.nSmsgRoomHeight = 100;
         consensus.nConfidentialSmsgHeight = 100;
         consensus.nHPMasternodeHeight = 100;
@@ -549,8 +581,18 @@ public:
         nPoolMaxParticipants = 20;
         nFulfilledRequestExpireTime = 5*60; // fulfilled requests expire in 5 minutes
 
-        vSporkAddresses = {"yjPtiKh2uwk3bDutTEA2q9mCtXyiZRWn55"};
-        nMinSporkKeys = 1;
+        // 0.21.0 testnet spork keys: same structure as mainnet (three equal keys, consensus sporks
+        // 2-of-3, kill sporks 1-of-3 except freeze bits 2-of-3, veto active). ORDER MATTERS: veto
+        // values name keys by index (0, 1, 2).
+        // spork1 (index 0) pubkey 0272698811bd5e0eb28fe282aca0914c4c44b97eefc83edc05cb9b4cb2388ec6a6
+        // spork2 (index 1) pubkey 0311379e3744e43bf8fc2272db3ba40abca675f995f638684e5b46445086781e77
+        // spork3 (index 2) pubkey 03e6522ac5d149c0f08724977013f1f81562de3f824005dc04a79f47f993dd0bab
+        vSporkAddresses = {"yND1Y1mQcxN4h1gSrgZajPriVvtMgScFJq", "ygeTgEALzt1DjgWckSRvc1r8gg6sKQUPb9", "yMPiCJXtZzqy2tu8VGJU2pbP7W3daqWSzj"};
+        nMinSporkKeys = 2;
+        // Retired: the 0.20.x testnet key. Its sporks are dropped without banning the relaying peer.
+        vRetiredSporkAddresses = {"yjPtiKh2uwk3bDutTEA2q9mCtXyiZRWn55"};
+        nSporkMinPeerProtoVersion = SPORK_KEYS_V2_PROTO_VERSION;
+        nSporkKeyEpoch = 0;
         fBIP9CheckMasternodesUpgraded = true;
 
         checkpointData = {
@@ -771,8 +813,13 @@ public:
         nPoolMaxParticipants = 20;
         nFulfilledRequestExpireTime = 5*60; // fulfilled requests expire in 5 minutes
 
-        vSporkAddresses = {"yjPtiKh2uwk3bDutTEA2q9mCtXyiZRWn55"};
-        nMinSporkKeys = 1;
+        // Same keys and structure as testnet (2-of-3). A devnet with its own keys sets -sporkaddr
+        // and -minsporkkeys.
+        vSporkAddresses = {"yND1Y1mQcxN4h1gSrgZajPriVvtMgScFJq", "ygeTgEALzt1DjgWckSRvc1r8gg6sKQUPb9", "yMPiCJXtZzqy2tu8VGJU2pbP7W3daqWSzj"};
+        nMinSporkKeys = 2;
+        vRetiredSporkAddresses = {"yjPtiKh2uwk3bDutTEA2q9mCtXyiZRWn55"};
+        nSporkMinPeerProtoVersion = SPORK_KEYS_V2_PROTO_VERSION;
+        nSporkKeyEpoch = 0;
         // devnets are started with no blocks and no MN, so we can't check for upgraded MN (as there are none)
         fBIP9CheckMasternodesUpgraded = false;
 
@@ -1022,8 +1069,10 @@ public:
         nPoolMinParticipants = 2;
         nPoolMaxParticipants = 20;
 
-        // privKey: cP4EKFyJsHT39LDqgdcB43Y3YXjNyjb5Fuas1GQSeAtjnZWmZEQK
-        vSporkAddresses = {"yj949n1UH6fDhw6HtVE5VMj2iSTaSWBMcW"};
+        // One key only: the functional test framework signs with a single -sporkkey, and
+        // SetMinSporkKeys requires a majority. Multi-key tests use -sporkaddr/-minsporkkeys.
+        // privKey: cVuxJ3pPqrG2Dc5qnue5sjcf7SqjtnsPonus5f4S4tkmSCipvXG4
+        vSporkAddresses = {"yf19tKN1yKMKafZ3Kume4ZvShnMoLdcoTA"};
         nMinSporkKeys = 1;
         // regtest usually has no masternodes in most tests, so don't check for upgraged MNs
         fBIP9CheckMasternodesUpgraded = false;

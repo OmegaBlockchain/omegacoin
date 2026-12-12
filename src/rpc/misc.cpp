@@ -27,6 +27,7 @@
 #include <validation.h>
 
 #include <masternode/sync.h>
+#include <killswitch.h>
 #include <spork.h>
 
 #include <stdint.h>
@@ -157,18 +158,34 @@ static UniValue spork(const JSONRPCRequest& request)
     if (strCommand == "show") {
         UniValue ret(UniValue::VOBJ);
         for (const auto& sporkDef : sporkDefs) {
+            if (killswitch::IsKillRangeSporkId(sporkDef.sporkId)) continue; // see getkillswitch
             ret.pushKV(std::string(sporkDef.name), sporkManager->GetSporkValue(sporkDef.sporkId));
         }
         return ret;
     } else if(strCommand == "active"){
         UniValue ret(UniValue::VOBJ);
         for (const auto& sporkDef : sporkDefs) {
+            if (killswitch::IsKillRangeSporkId(sporkDef.sporkId)) continue; // see getkillswitch
             ret.pushKV(std::string(sporkDef.name), sporkManager->IsSporkActive(sporkDef.sporkId));
         }
         return ret;
     }
 
     return NullUniValue;
+}
+
+/** Refuse kill switch and veto values nodes would ignore (RPC_INVALID_PARAMETER). */
+static void CheckKillRangeValue(SporkId nSporkID, int64_t nValue)
+{
+    if (nSporkID == killswitch::SPORK_ID_VETO) {
+        if (!killswitch::DecodeVeto(nValue, sporkManager->GetSporkKeyIDs().size(), sporkManager->GetSporkKeyEpoch())) {
+            throw JSONRPCError(RPC_INVALID_PARAMETER, strprintf("Invalid veto value: bit i names spork key i (see getkillswitch \"keys\"), "
+                                                                "bits 48..55 the key epoch (%u), bits 56..63 zero; the epoch alone lifts",
+                                                                sporkManager->GetSporkKeyEpoch()));
+        }
+    } else if (killswitch::IsKillRangeSporkId(nSporkID) && !killswitch::DecodeValue(nValue)) {
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid kill switch value: bits 0..47 mask, bits 48..55 ttl hours 1..168, bits 56..63 zero; 0 lifts (use contrib/killswitch/encode.py)");
+    }
 }
 
 static UniValue sporkupdate(const JSONRPCRequest& request)
@@ -180,7 +197,7 @@ static UniValue sporkupdate(const JSONRPCRequest& request)
             {"value", RPCArg::Type::NUM, RPCArg::Optional::NO, "The new desired value of the spork"},
         },
         RPCResult{
-            RPCResult::Type::STR, "result", "\"success\" if spork value was updated or this help otherwise"
+            RPCResult::Type::STR, "result", "\"success\" if spork value was updated; an error explains a refusal"
         },
         RPCExamples{
             HelpExampleCli("sporkupdate", "SPORK_2_INSTANTSEND_ENABLED 4070908800")
@@ -202,12 +219,149 @@ static UniValue sporkupdate(const JSONRPCRequest& request)
     // SPORK VALUE
     int64_t nValue = request.params[1].get_int64();
 
+    CheckKillRangeValue(nSporkID, nValue);
+
     // broadcast new spork
-    if (sporkManager->UpdateSpork(nSporkID, nValue, *node.connman)) {
-        return "success";
+    std::string strError;
+    if (!sporkManager->UpdateSpork(nSporkID, nValue, *node.connman, &strError)) {
+        throw JSONRPCError(RPC_MISC_ERROR, strError);
+    }
+    return "success";
+}
+
+static UniValue sporksign(const JSONRPCRequest& request)
+{
+    RPCHelpMan{"sporksign",
+        "\nSign a spork value with \"-sporkkey\" and store it on this node, without relaying it.\n"
+        "For offline signing: run this on a node that is never connected, carry \"hex\" to an online\n"
+        "node and broadcast it there with sporkrelay. The online node never needs the key.\n"
+        "Signed at max(now, this key's latest message for the spork on this node + 1 s).\n",
+        {
+            {"name", RPCArg::Type::STR, RPCArg::Optional::NO, "The name of the spork"},
+            {"value", RPCArg::Type::NUM, RPCArg::Optional::NO, "The value (kill switch values: contrib/killswitch/encode.py)"},
+        },
+        RPCResult{
+            RPCResult::Type::OBJ, "", "",
+            {
+                {RPCResult::Type::STR_HEX, "hex", "the signed spork message, as relayed on the network (input to sporkrelay)"},
+                {RPCResult::Type::STR_HEX, "hash", "the spork message hash"},
+                {RPCResult::Type::NUM, "spork_id", "the spork id"},
+                {RPCResult::Type::NUM, "value", "the signed value"},
+                {RPCResult::Type::NUM, "time_signed", "the signing time"},
+                {RPCResult::Type::STR, "signer", "the spork address that signed"},
+            }},
+        RPCExamples{
+            HelpExampleCli("sporksign", "SPORK_OMEGA_KILL_TROLLBOX 6755399441055752")
+        },
+    }.Check(request);
+
+    const SporkId nSporkID = CSporkManager::GetSporkIDByName(request.params[0].get_str());
+    if (nSporkID == SPORK_INVALID) {
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid spork name");
+    }
+    const int64_t nValue = request.params[1].get_int64();
+    CheckKillRangeValue(nSporkID, nValue);
+
+    std::string strError;
+    const auto spork = sporkManager->SignSpork(nSporkID, nValue, strError);
+    if (!spork) {
+        throw JSONRPCError(RPC_MISC_ERROR, "Not signed: " + strError);
+    }
+    CDataStream ss(SER_NETWORK, PROTOCOL_VERSION);
+    ss << *spork;
+    const auto signer = spork->GetSignerKeyID();
+    UniValue ret(UniValue::VOBJ);
+    ret.pushKV("hex", HexStr(std::vector<unsigned char>(ss.begin(), ss.end())));
+    ret.pushKV("hash", spork->GetHash().ToString());
+    ret.pushKV("spork_id", static_cast<int>(spork->nSporkID));
+    ret.pushKV("value", spork->nValue);
+    ret.pushKV("time_signed", spork->nTimeSigned);
+    ret.pushKV("signer", signer ? EncodeDestination(PKHash(*signer)) : "");
+    return ret;
+}
+
+static UniValue sporkrelay(const JSONRPCRequest& request)
+{
+    RPCHelpMan{"sporkrelay",
+        "\nBroadcast a spork signed elsewhere (sporksign on an offline node). It is checked with the\n"
+        "rules peers apply (known spork, valid value, signed by a spork key of this network, not dated\n"
+        "more than 10 minutes ahead, a kill not already expired, newer than that key's message here),\n"
+        "stored and relayed. No private key is needed on this node.\n",
+        {
+            {"hex", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "The signed spork message (\"hex\" from sporksign, or \"proof.raw\" from getkillswitch)"},
+        },
+        RPCResult{
+            RPCResult::Type::OBJ, "", "",
+            {
+                {RPCResult::Type::STR_HEX, "hash", "the spork message hash"},
+                {RPCResult::Type::NUM, "spork_id", "the spork id"},
+                {RPCResult::Type::NUM, "value", "the value"},
+                {RPCResult::Type::NUM, "time_signed", "the signing time"},
+                {RPCResult::Type::STR, "signer", "the spork address that signed"},
+            }},
+        RPCExamples{
+            HelpExampleCli("sporkrelay", "\"<hex>\"")
+        },
+    }.Check(request);
+
+    NodeContext& node = EnsureNodeContext(request.context);
+    if (!node.connman) {
+        throw JSONRPCError(RPC_CLIENT_P2P_DISABLED, "Error: Peer-to-peer functionality missing or disabled");
     }
 
-    return NullUniValue;
+    const std::vector<unsigned char> raw = ParseHexV(request.params[0], "hex");
+    CSporkMessage spork;
+    try {
+        CDataStream ss(raw, SER_NETWORK, PROTOCOL_VERSION);
+        ss >> spork;
+        if (!ss.empty()) throw std::ios_base::failure("trailing data");
+    } catch (const std::exception&) {
+        throw JSONRPCError(RPC_DESERIALIZATION_ERROR, "Spork decode failed");
+    }
+
+    const std::string strError = sporkManager->RelaySignedSpork(spork, *node.connman);
+    if (!strError.empty()) {
+        throw JSONRPCError(RPC_VERIFY_REJECTED, "Not relayed: " + strError);
+    }
+    const auto signer = spork.GetSignerKeyID();
+    UniValue ret(UniValue::VOBJ);
+    ret.pushKV("hash", spork.GetHash().ToString());
+    ret.pushKV("spork_id", static_cast<int>(spork.nSporkID));
+    ret.pushKV("value", spork.nValue);
+    ret.pushKV("time_signed", spork.nTimeSigned);
+    ret.pushKV("signer", signer ? EncodeDestination(PKHash(*signer)) : "");
+    return ret;
+}
+
+static UniValue getkillswitch(const JSONRPCRequest& request)
+{
+    RPCHelpMan{"getkillswitch",
+        "\nShows the network kill switch state: every kill spork held (IDs 10100..10199), per signer,\n"
+        "and for each known group the live mask, local overrides and each bit's state and source\n"
+        "(network, forced, ignored or none). Freeze bits (\"min_keys\" 2) need two keys. Unknown IDs in the\n"
+        "range are reported raw under \"unknown\".\n"
+        "Every signer and veto entry has a \"proof\" (raw signed spork, signed digest, signature) so a client\n"
+        "can verify it against its own pinned spork keys without trusting this node (contrib/killswitch/verify.py).\n",
+        {},
+        RPCResult{
+            RPCResult::Type::OBJ, "", "",
+            {
+                {RPCResult::Type::BOOL, "enabled", "false when started with -killswitch=0"},
+                {RPCResult::Type::NUM, "adjusted_time", "network adjusted time used for expiry"},
+                {RPCResult::Type::OBJ, "signing", "how sporks are signed on this network: \"network\", \"scheme\" (\"message\" or \"hash\"), \"message_magic\"", {{RPCResult::Type::ELISION, "", ""}}},
+                {RPCResult::Type::ARR, "keys", "spork keys in configured order (index used by the veto spork), with \"key_id\" and \"vetoed\"", {{RPCResult::Type::ELISION, "", ""}}},
+                {RPCResult::Type::BOOL, "veto_active", "true with 3 or more spork keys: a key vetoed by every other key has no kill effect"},
+                {RPCResult::Type::ARR, "vetoes", "veto sporks (ID 10199) held, per signer", {{RPCResult::Type::ELISION, "", ""}}},
+                {RPCResult::Type::OBJ_DYN, "groups", "per group, keyed by group name", {{RPCResult::Type::ELISION, "", ""}}},
+                {RPCResult::Type::OBJ_DYN, "unknown", "other spork IDs in 10100..10199, keyed by ID", {{RPCResult::Type::ELISION, "", ""}}},
+            }},
+        RPCExamples{
+            HelpExampleCli("getkillswitch", "")
+            + HelpExampleRpc("getkillswitch", "")
+        },
+    }.Check(request);
+
+    return killswitch::ToJson();
 }
 
 static UniValue validateaddress(const JSONRPCRequest& request)
@@ -1321,6 +1475,9 @@ static const CRPCCommand commands[] =
     { "dash",               "mnsync",                 &mnsync,                 {} },
     { "dash",               "spork",                  &spork,                  {"command"} },
     { "dash",               "sporkupdate",            &sporkupdate,            {"name","value"} },
+    { "dash",               "getkillswitch",          &getkillswitch,          {} },
+    { "dash",               "sporksign",              &sporksign,              {"name","value"} },
+    { "dash",               "sporkrelay",             &sporkrelay,             {"hex"} },
 
     /* Not shown in help */
     { "hidden",             "setmocktime",            &setmocktime,            {"timestamp"}},

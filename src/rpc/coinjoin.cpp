@@ -5,6 +5,7 @@
 #include <node/context.h>
 #include <validation.h>
 #ifdef ENABLE_WALLET
+#include <chainparams.h>
 #include <coinjoin/client.h>
 #include <coinjoin/options.h>
 #include <wallet/rpcwallet.h>
@@ -31,6 +32,10 @@ static UniValue coinjoin(const JSONRPCRequest& request)
                 RPCResults{},
                 RPCExamples{""},
             }.Check(request);
+
+    if (Params().CoinJoinDisabled()) {
+        throw JSONRPCError(RPC_MISC_ERROR, "CoinJoin is not available on this network");
+    }
 
     std::shared_ptr<CWallet> const wallet = GetWalletForJSONRPCRequest(request);
     if (!wallet) return NullUniValue;

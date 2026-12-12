@@ -25,7 +25,7 @@ class DIP3Test(BitcoinTestFramework):
         self.supports_cli = False
 
         self.extra_args = ["-budgetparams=10:10:10"]
-        self.extra_args += ["-sporkkey=cP4EKFyJsHT39LDqgdcB43Y3YXjNyjb5Fuas1GQSeAtjnZWmZEQK"]
+        self.extra_args += ["-sporkkey=cVuxJ3pPqrG2Dc5qnue5sjcf7SqjtnsPonus5f4S4tkmSCipvXG4"]
         self.extra_args += ["-dip3params=135:150"]
 
 

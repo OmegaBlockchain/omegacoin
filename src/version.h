@@ -18,7 +18,9 @@
 //! relay is unchanged.
 //! 70235: stall-recovery fork at block 3,580,000 (difficulty relief after long
 //! block gaps, 10 minute future block time limit). See FORK_3580000_MIN_PROTO_VERSION.
-static const int PROTOCOL_VERSION = 70235;
+//! 70236: 0.21.0 spork key set (three new keys) and network kill switch. See
+//! SPORK_KEYS_V2_PROTO_VERSION. No message format change.
+static const int PROTOCOL_VERSION = 70236;
 
 //! initial proto version, to be increased after version/verack negotiation
 static const int INIT_PROTO_VERSION = 209;
@@ -80,7 +82,15 @@ static const int FORK_3300000_MIN_PROTO_VERSION = 70233;
 //! Minimum protocol version required once the stall-recovery fork enforcement height is reached.
 //! 70234 already exists in builds without the fork rules, so fork-aware nodes report 70235.
 //! See nPowEmergencyEnforcementHeight.
-static const int FORK_3580000_MIN_PROTO_VERSION = 70235;
+//! 70236 (not 70235): 70235 was never released, and development builds at 70235 lack the
+//! governance pause and the 0.21.0 spork key set, so they are disconnected too.
+static const int FORK_3580000_MIN_PROTO_VERSION = 70236;
+
+//! First protocol version with the 0.21.0 spork key set. On mainnet sporks are relayed and
+//! served only to peers at or above it: older peers know only the retired key and would
+//! ban a node relaying a spork signed by a new key (spork.cpp ProcessSpork).
+//! Unreleased 70235 builds also have the old key, hence a separate version.
+static const int SPORK_KEYS_V2_PROTO_VERSION = 70236;
 
 // Make sure that none of the values above collide with `ADDRV2_FORMAT`.
 

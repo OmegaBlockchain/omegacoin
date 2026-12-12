@@ -281,6 +281,7 @@ BITCOIN_CORE_H = \
   script/standard.h \
   shutdown.h \
   spork.h \
+  killswitch.h \
   stacktraces.h \
   streams.h \
   statsd_client.h \
@@ -473,6 +474,7 @@ libbitcoin_server_a_SOURCES = \
   script/sigcache.cpp \
   shutdown.cpp \
   spork.cpp \
+  killswitch.cpp \
   statsd_client.cpp \
   timedata.cpp \
   torcontrol.cpp \

@@ -10,6 +10,7 @@
 #include <clientversion.h>
 #include <coins.h>
 #include <evo/deterministicmns.h>
+#include <governance/governance.h>
 #include <governance/vote.h>
 #include <netbase.h>
 #include <qt/clientmodel.h>
@@ -374,6 +375,16 @@ GovernanceList::GovernanceList(QWidget* parent) :
 
     connect(timer, &QTimer::timeout, this, &GovernanceList::updateProposalList);
 
+    // Governance pause (0.21.0 mainnet): voting and proposal creation are off.
+    if (IsGovernanceNetworkPaused()) {
+        const QString paused = tr("Governance is paused until a later mandatory release");
+        for (QPushButton* button : {ui->voteYesButton, ui->voteNoButton, ui->voteAbstainButton, ui->createProposalButton}) {
+            button->setEnabled(false);
+            button->setToolTip(paused);
+        }
+        ui->filterLineEdit->setPlaceholderText(paused);
+    }
+
     GUIUtil::updateFonts();
 }
 
@@ -413,6 +424,10 @@ bool GovernanceList::executeRpc(const std::string& command, std::string& result)
 
 void GovernanceList::voteOnProposal(const QString& outcome)
 {
+    if (IsGovernanceNetworkPaused()) {
+        QMessageBox::warning(this, tr("Voting"), tr("Governance is paused until a later mandatory release."));
+        return;
+    }
     if (!walletModel) {
         QMessageBox::warning(this, tr("Voting"), tr("Wallet not available."));
         return;
@@ -481,6 +496,10 @@ void GovernanceList::onVoteAbstainClicked()
 
 void GovernanceList::onCreateProposalClicked()
 {
+    if (IsGovernanceNetworkPaused()) {
+        QMessageBox::warning(this, tr("Create Proposal"), tr("Governance is paused until a later mandatory release."));
+        return;
+    }
     if (!walletModel) {
         QMessageBox::warning(this, tr("Create Proposal"), tr("Wallet not available."));
         return;

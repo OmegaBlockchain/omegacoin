@@ -111,6 +111,17 @@ public:
     int FulfilledRequestExpireTime() const { return nFulfilledRequestExpireTime; }
     const std::vector<std::string>& SporkAddresses() const { return vSporkAddresses; }
     int MinSporkKeys() const { return nMinSporkKeys; }
+    //! Former spork addresses. Their sporks are dropped silently, without a ban, so peers
+    //! still relaying them during a key rotation are not disconnected.
+    const std::vector<std::string>& RetiredSporkAddresses() const { return vRetiredSporkAddresses; }
+    //! Sporks are relayed and served only to peers at or above this protocol version
+    //! (peers below it use another spork key set and would ban us).
+    int SporkMinPeerProtoVersion() const { return nSporkMinPeerProtoVersion; }
+    //! Spork key-set epoch, named in kill switch veto values. Bump it whenever
+    //! vSporkAddresses changes, so vetoes signed for the old key set are void.
+    uint8_t SporkKeyEpoch() const { return nSporkKeyEpoch; }
+    //! CoinJoin removed from this network's surface (0.21.0 mainnet). Not consensus.
+    bool CoinJoinDisabled() const { return fCoinJoinDisabled; }
     bool BIP9CheckMasternodesUpgraded() const { return fBIP9CheckMasternodesUpgraded; }
     std::optional<Consensus::LLMQParams> GetLLMQ(Consensus::LLMQType llmqType) const;
 
@@ -147,6 +158,10 @@ protected:
     int nFulfilledRequestExpireTime;
     std::vector<std::string> vSporkAddresses;
     int nMinSporkKeys;
+    std::vector<std::string> vRetiredSporkAddresses;
+    int nSporkMinPeerProtoVersion{0};
+    uint8_t nSporkKeyEpoch{0};
+    bool fCoinJoinDisabled{false};
     bool fBIP9CheckMasternodesUpgraded;
     uint16_t nDefaultPlatformP2PPort;
     uint16_t nDefaultPlatformHTTPPort;

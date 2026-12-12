@@ -4,6 +4,8 @@
 
 #include <coinjoin/options.h>
 
+#include <chainparams.h>
+
 #include <util/system.h>
 #include <univalue.h>
 
@@ -22,7 +24,8 @@ CCoinJoinClientOptions& CCoinJoinClientOptions::Get()
 void CCoinJoinClientOptions::SetEnabled(bool fEnabled)
 {
     CCoinJoinClientOptions& options = CCoinJoinClientOptions::Get();
-    options.fEnableCoinJoin = fEnabled;
+    // 0.21.0: CoinJoin is removed from mainnet; it cannot be re-enabled at runtime.
+    options.fEnableCoinJoin = fEnabled && !Params().CoinJoinDisabled();
 }
 
 void CCoinJoinClientOptions::SetMultiSessionEnabled(bool fEnabled)

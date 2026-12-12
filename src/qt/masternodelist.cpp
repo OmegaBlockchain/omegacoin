@@ -3,6 +3,8 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include <qt/masternodelist.h>
+
+#include <killswitch.h>
 #include <qt/forms/ui_masternodelist.h>
 
 #include <evo/deterministicmns.h>
@@ -405,6 +407,11 @@ void MasternodeList::copyCollateralOutpoint_clicked()
 void MasternodeList::on_btnCreateMasternode_clicked()
 {
     if (!walletModel || !clientModel) {
+        return;
+    }
+    if (killswitch::IsKilled(killswitch::bit::QT_MN_WIZARD)) {
+        QMessageBox::warning(this, tr("Masternode wizard"),
+            QString::fromStdString(killswitch::KilledMessage(killswitch::bit::QT_MN_WIZARD)));
         return;
     }
 

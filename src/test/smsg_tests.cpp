@@ -3,6 +3,8 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include <crypto/hmac_sha256.h>
+#include <killswitch.h>
+#include <util/system.h>
 #include <smsg/db.h>
 #include <smsg/smessage.h>
 #include <test/util/setup_common.h>
@@ -10,7 +12,9 @@
 
 #include <boost/test/unit_test.hpp>
 
+#include <algorithm>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <string>
 #include <vector>
@@ -334,6 +338,183 @@ BOOST_AUTO_TEST_CASE(token_sample_covers_whole_message)
         smsgModule.buckets.erase(bucketTime);
     }
     SetMockTime(0);
+}
+
+// Kill switch M3: a receive kill drops messages before Store, so the node's
+// buckets never match its peers'. Their tokens are remembered and left out of
+// smsgWant while the kill lasts, so the same messages are not downloaded on
+// every sync round.
+namespace {
+void ForceKills(const std::vector<std::string>& names)
+{
+    ArgsManager am;
+    killswitch::AddOptions(am);
+    std::vector<std::string> args{"test"};
+    for (const auto& n : names) args.push_back("-killswitchforce=" + n);
+    std::vector<const char*> argv;
+    for (const auto& a : args) argv.push_back(a.c_str());
+    std::string error;
+    BOOST_REQUIRE(am.ParseParameters(argv.size(), argv.data(), error));
+    BOOST_REQUIRE(killswitch::InitFromArgs(am, error));
+}
+
+std::vector<uint8_t> FilledMessage(uint8_t version, int64_t timestamp, uint8_t fill, uint32_t n = 80)
+{
+    std::vector<uint8_t> v = MakeMessage(n, n, timestamp);
+    ((smsg::SecureMessage*)v.data())->version[0] = version;
+    for (size_t i = smsg::SMSG_HDR_LEN; i < v.size(); ++i) v[i] = (uint8_t)(i + fill);
+    return v;
+}
+
+//! The token this node would store for v (what an honest peer advertises in smsgHave).
+smsg::SecMsgToken StoredToken(std::vector<uint8_t>& v)
+{
+    const smsg::SecureMessage* psmsg = (const smsg::SecureMessage*)v.data();
+    const int64_t bucketTime = psmsg->timestamp - (psmsg->timestamp % smsg::SMSG_BUCKET_LEN);
+    LOCK(smsgModule.cs_smsg);
+    BOOST_REQUIRE_EQUAL(smsgModule.Store(v.data(), v.data() + smsg::SMSG_HDR_LEN, psmsg->nPayload, false), (int)smsg::SMSG_NO_ERROR);
+    BOOST_REQUIRE_EQUAL(smsgModule.buckets[bucketTime].setTokens.size(), 1U);
+    smsg::SecMsgToken t = *smsgModule.buckets[bucketTime].setTokens.begin();
+    smsgModule.buckets.erase(bucketTime);
+    return t;
+}
+
+struct KillReset {
+    KillReset() { killswitch::ResetForTesting(); }
+    ~KillReset()
+    {
+        killswitch::ResetForTesting();
+        LOCK(smsgModule.cs_smsg);
+        smsgModule.ClearKillDropped();
+        SetMockTime(0);
+    }
+};
+} // namespace
+
+BOOST_AUTO_TEST_CASE(receive_kill_suppresses_want_until_lift)
+{
+    KillReset reset;
+    const int64_t now = 1800000000;
+    SetMockTime(now);
+    std::vector<uint8_t> msg = FilledMessage(2, now - 120, 1);
+    const smsg::SecMsgToken token = StoredToken(msg);
+
+    ForceKills({"SMSG_NET.recv_free"});
+    LOCK(smsgModule.cs_smsg);
+    BOOST_CHECK(!smsgModule.IsWantSuppressedByKill(token)); // never dropped
+    BOOST_CHECK(smsgModule.NoteKillDropped(msg.data(), msg.data() + smsg::SMSG_HDR_LEN, 80, now));
+    BOOST_CHECK_EQUAL(smsgModule.KillDroppedCount(), 1U);
+    // The token the peer advertises matches the one remembered.
+    BOOST_CHECK(smsgModule.IsWantSuppressedByKill(token));
+    BOOST_CHECK(smsgModule.IsWantSuppressedByKill(token)); // stays while killed
+
+    // Another message in the same second (different sample) is not affected.
+    smsg::SecMsgToken other_token = token;
+    other_token.sample[0] ^= 1;
+    BOOST_CHECK(!smsgModule.IsWantSuppressedByKill(other_token));
+
+    // Lift: requested normally again, and forgotten.
+    killswitch::ResetForTesting();
+    BOOST_CHECK(!smsgModule.IsWantSuppressedByKill(token));
+    BOOST_CHECK_EQUAL(smsgModule.KillDroppedCount(), 0U);
+}
+
+BOOST_AUTO_TEST_CASE(receive_kill_kinds_follow_their_own_bit)
+{
+    KillReset reset;
+    const int64_t now = 1800000000;
+    SetMockTime(now);
+    std::vector<uint8_t> free_msg = FilledMessage(2, now - 60, 1);
+    std::vector<uint8_t> paid_msg = FilledMessage(3, now - 60, 2);
+    std::vector<uint8_t> topic_msg = FilledMessage(smsg::SMSG_VERSION_TOPIC, now - 60, 3);
+    BOOST_CHECK(smsg::CSMSG::KillDropKindOf((const smsg::SecureMessage*)free_msg.data()) == smsg::CSMSG::KillDropKind::FREE);
+    BOOST_CHECK(smsg::CSMSG::KillDropKindOf((const smsg::SecureMessage*)paid_msg.data()) == smsg::CSMSG::KillDropKind::PAID);
+    BOOST_CHECK(smsg::CSMSG::KillDropKindOf((const smsg::SecureMessage*)topic_msg.data()) == smsg::CSMSG::KillDropKind::TOPIC);
+    const smsg::SecMsgToken tf = StoredToken(free_msg);
+    const smsg::SecMsgToken tp = StoredToken(paid_msg);
+    const smsg::SecMsgToken tt = StoredToken(topic_msg);
+
+    ForceKills({"SMSG_NET.recv_free", "SMSG_NET.recv_paid", "ROOMS.recv_topic"});
+    {
+        LOCK(smsgModule.cs_smsg);
+        for (auto* v : {&free_msg, &paid_msg, &topic_msg}) {
+            BOOST_CHECK(smsgModule.NoteKillDropped(v->data(), v->data() + smsg::SMSG_HDR_LEN, 80, now));
+        }
+        BOOST_CHECK(smsgModule.IsWantSuppressedByKill(tf));
+        BOOST_CHECK(smsgModule.IsWantSuppressedByKill(tp));
+        BOOST_CHECK(smsgModule.IsWantSuppressedByKill(tt));
+    }
+    // Only recv_paid lifted: the paid message is wanted again, the others not.
+    ForceKills({"SMSG_NET.recv_free", "ROOMS.recv_topic"});
+    LOCK(smsgModule.cs_smsg);
+    BOOST_CHECK(!smsgModule.IsWantSuppressedByKill(tp));
+    BOOST_CHECK(smsgModule.IsWantSuppressedByKill(tf));
+    BOOST_CHECK(smsgModule.IsWantSuppressedByKill(tt));
+    BOOST_CHECK_EQUAL(smsgModule.KillDroppedCount(), 2U);
+}
+
+BOOST_AUTO_TEST_CASE(receive_kill_tokens_bounded_and_pruned)
+{
+    KillReset reset;
+    const int64_t now = 1800000000;
+    SetMockTime(now);
+    ForceKills({"SMSG_NET.recv_free"});
+    LOCK(smsgModule.cs_smsg);
+
+    // Outside the window: not remembered (peers' smsgHave for them is refused anyway).
+    std::vector<uint8_t> old_msg = FilledMessage(2, now - (int64_t)smsg::SMSG_RETENTION - 1, 1);
+    std::vector<uint8_t> future_msg = FilledMessage(2, now + (int64_t)smsg::SMSG_TIME_LEEWAY + 1, 1);
+    BOOST_CHECK(!smsgModule.NoteKillDropped(old_msg.data(), old_msg.data() + smsg::SMSG_HDR_LEN, 80, now));
+    BOOST_CHECK(!smsgModule.NoteKillDropped(future_msg.data(), future_msg.data() + smsg::SMSG_HDR_LEN, 80, now));
+    BOOST_CHECK_EQUAL(smsgModule.KillDroppedCount(), 0U);
+
+    // Capped: a peer sending junk cannot grow it without limit. When full, the
+    // oldest remembered token is evicted, so junk sent once cannot keep real
+    // messages out for the whole kill.
+    std::vector<uint8_t> m = FilledMessage(2, now - 3600, 0, 16);
+    for (uint32_t i = 0; i < smsg::SMSG_MAX_KILL_DROPPED; ++i) {
+        memcpy(m.data() + smsg::SMSG_HDR_LEN, &i, sizeof(i)); // distinct payloads
+        ((smsg::SecureMessage*)m.data())->timestamp = now - 3600 + (i % 3000);
+        BOOST_REQUIRE(smsgModule.NoteKillDropped(m.data(), m.data() + smsg::SMSG_HDR_LEN, 16, now));
+    }
+    BOOST_CHECK_EQUAL(smsgModule.KillDroppedCount(), smsg::SMSG_MAX_KILL_DROPPED);
+    auto min_seq = [] {
+        uint64_t lo = std::numeric_limits<uint64_t>::max();
+        for (const auto& [t, e] : smsgModule.m_kill_dropped) lo = std::min(lo, e.seq);
+        return lo;
+    };
+    const uint64_t first_seq = min_seq(); // the counter runs on across tests
+    uint32_t extra = smsg::SMSG_MAX_KILL_DROPPED;
+    memcpy(m.data() + smsg::SMSG_HDR_LEN, &extra, sizeof(extra));
+    BOOST_CHECK(smsgModule.NoteKillDropped(m.data(), m.data() + smsg::SMSG_HDR_LEN, 16, now));
+    BOOST_CHECK_EQUAL(smsgModule.KillDroppedCount(), smsg::SMSG_MAX_KILL_DROPPED);
+    BOOST_CHECK_EQUAL(min_seq(), first_seq + 1); // the first token was evicted, the new one kept
+    // Re-noting a remembered token neither duplicates nor evicts.
+    BOOST_CHECK(smsgModule.NoteKillDropped(m.data(), m.data() + smsg::SMSG_HDR_LEN, 16, now));
+    BOOST_CHECK_EQUAL(smsgModule.KillDroppedCount(), smsg::SMSG_MAX_KILL_DROPPED);
+    BOOST_CHECK_EQUAL(min_seq(), first_seq + 1);
+    // The order queue stays bounded however much is pushed through.
+    for (uint32_t i = 0; i < 3 * smsg::SMSG_MAX_KILL_DROPPED; ++i) {
+        uint32_t v = 0x80000000U + i;
+        memcpy(m.data() + smsg::SMSG_HDR_LEN, &v, sizeof(v));
+        BOOST_REQUIRE(smsgModule.NoteKillDropped(m.data(), m.data() + smsg::SMSG_HDR_LEN, 16, now));
+    }
+    BOOST_CHECK_EQUAL(smsgModule.KillDroppedCount(), smsg::SMSG_MAX_KILL_DROPPED);
+    BOOST_CHECK(smsgModule.m_kill_dropped_order.size() <= 2 * (size_t)smsg::SMSG_MAX_KILL_DROPPED);
+
+    // Pruned as they leave the retention window (all are about now - 3600).
+    smsgModule.PruneKillDropped(now);
+    BOOST_CHECK_EQUAL(smsgModule.KillDroppedCount(), smsg::SMSG_MAX_KILL_DROPPED);
+    smsgModule.PruneKillDropped(now + (int64_t)smsg::SMSG_RETENTION);
+    BOOST_CHECK_EQUAL(smsgModule.KillDroppedCount(), 0U);
+
+    // Forgotten at once when no receive bit is killed any more.
+    BOOST_CHECK(smsgModule.NoteKillDropped(m.data(), m.data() + smsg::SMSG_HDR_LEN, 16, now));
+    smsgModule.PruneKillDropped(now);
+    BOOST_CHECK_EQUAL(smsgModule.KillDroppedCount(), 1U);
+    killswitch::ResetForTesting();
+    smsgModule.PruneKillDropped(now);
+    BOOST_CHECK_EQUAL(smsgModule.KillDroppedCount(), 0U);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

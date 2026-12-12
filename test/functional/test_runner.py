@@ -78,6 +78,7 @@ EXTENDED_SCRIPTS = [
     # Longest test should go first, to favor running tests in parallel
     'feature_pruning.py', # NOTE: Prune mode is incompatible with -txindex, should work with governance validation disabled though.
     'feature_dbcrash.py',
+    'feature_killswitch_stress.py',
 ]
 
 BASE_SCRIPTS = [
@@ -109,6 +110,13 @@ BASE_SCRIPTS = [
     'wallet_dump.py',
     'wallet_listtransactions.py',
     'feature_multikeysporks.py',
+    'feature_killswitch.py',
+    'feature_killswitch_veto.py',
+    'feature_killswitch_smsg.py',
+    'feature_killswitch_relay.py',
+    'feature_killswitch_scenarios.py',
+    'feature_killswitch_smsg_handshake.py',
+    'feature_killswitch_smsg_reannounce.py',
     'feature_dip3_v19.py',
     'feature_llmq_signing.py', # NOTE: needs dash_hash to pass
     'feature_llmq_signing.py --spork21', # NOTE: needs dash_hash to pass

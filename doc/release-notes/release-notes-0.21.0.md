@@ -13,8 +13,15 @@ release.
 - New secure-messaging (SMSG) network rules. 0.21.0 nodes exchange SMSG only
   with other 0.21.0 nodes; 0.20.x nodes keep messaging among themselves until
   they upgrade.
+- **Network kill switch**: twelve narrow spork groups that switch off one
+  feature at a time during an incident, with a 7 day maximum lifetime. See
+  "Network kill switch".
+- **New spork keys.** The spork key is replaced by three new keys: two of
+  three for consensus sporks, and two keys can veto the third.
+- **Governance and superblocks paused** on mainnet from block 3,580,000, and
+  **CoinJoin removed** from mainnet.
 
-`PROTOCOL_VERSION` is `70235`. `MIN_PEER_PROTO_VERSION` stays `70232` until
+`PROTOCOL_VERSION` is `70236` (70235: fork rules; 70236: new spork key set). `MIN_PEER_PROTO_VERSION` stays `70232` until
 the fork enforcement height, so 0.21.0 nodes sync with 0.20.9 nodes until then.
 **Upgrade all masternodes, miners, pools, exchanges and messaging users.**
 
@@ -43,13 +50,155 @@ algorithm only lowers the difficulty a little for each slow block. From block
   producing valid blocks. `getblocktemplate` reports the relief value for
   `curtime` in `bits`; **pools must refresh templates** (as they already do) to
   pick up the relief during a stall.
-- Peers older than protocol `70235` are disconnected from block 3,578,500.
+- Peers older than protocol `70236` (0.21.0) are disconnected from block 3,578,500.
   Nodes that have not upgraded by block 3,580,000 reject the first relief
   block and stop following the network.
 
 The internal miner (`generatetoaddress`) now also refreshes the block time and
 difficulty while it searches, and stops working on a block whose parent has
 been replaced by a peer's block.
+
+## Network kill switch
+
+A kill switch turns off one small feature on every node at once while a bug is
+being fixed: disable first, patch second. The full guide for operators and key
+holders is [doc/killswitch.md](../killswitch.md). Each group has one spork
+(`SPORK_OMEGA_KILL_<GROUP>`, IDs 10100–10111):
+
+| Group | Covers |
+|-------|--------|
+| `SMSG_NET` | SMSG P2P handlers (`inv`, `show`, `have`, `want`, `msg`, `match`, `peer_control`), acceptance of free or paid messages, own announcements, or all SMSG P2P |
+| `SMSG_LOCAL` | Decrypt attempts, sending, anonymous sending, `smsgimport`, paid funding, block and chain scans, bucket scans, ZMQ `hashsmsg`/`rawsmsg`, SMSG key RPCs, `smsgpurge`/`smsgclearbuckets`, Qt Messages send, reading stored messages (`smsginbox`, `smsgoutbox`, `smsgview`, Qt views) |
+| `TROLLBOX` | Storing, sending, paid messages, `trollboxlist` |
+| `ROOMS` | Accepting topic messages, topic decrypt, topic index, `smsggetmessages`, subscribe/join, room creation, room reads |
+| `ANCHOR` | `anchormsg`, `anchorcommit`, auto-commit (queue kept), `verifymsg`/`getmsgproof` |
+| `P2P_SERVICES` | Bloom filters and `merkleblock`, BIP157 filters, `mempool`, `getmnlistd`, `getqrinfo`, legacy `ix` |
+| `MEMPOOL_SPECIAL` | Mempool acceptance per special transaction type |
+| `MEMPOOL_SCRIPT` | Mempool acceptance of transactions with pushes over 520 bytes, or over 100 000 bytes |
+| `WALLET_RPC` | Wallet sends and the Qt send dialog, `sendrawtransaction`, `protx` writes, PSBT, key import/export |
+| `QT` | Update check, masternode wizard, `omega:` URI handling |
+| `GATEWAY`, `APP` | Reported for omegagateway and the app, which enforce them |
+
+- **No kill touches block or transaction validity.** Mempool kills are
+  relay policy only: blocks containing such transactions stay valid.
+- A kill only drops, refuses or skips work. It never bans, disconnects or
+  deletes anything. Killed RPCs fail with `disabled by network kill switch:
+  <group>.<bit>`.
+- Every kill expires: at most 168 hours (7 days) after it was signed.
+- SMSG receive kills (`SMSG_NET.recv_free`, `recv_paid`, `ROOMS.recv_topic`)
+  remember the messages they drop, so the node does not download them again
+  on every bucket change; they are fetched normally after the lift.
+- Block production and the RPCs `getblocktemplate`, `submitblock`,
+  `generatetoaddress`, `getkillswitch`, `spork`, `sporkupdate`, `sporksign`,
+  `sporkrelay`, `stop`, `help`, `getblockchaininfo`, `getnetworkinfo` and
+  `getblockcount` can never be killed.
+- Mempool kills (`MEMPOOL_SPECIAL`, `MEMPOOL_SCRIPT`) also remove matching
+  transactions already in the mempool (checked every 30 seconds; the mempool
+  is walked only after the kill state changes), so mining nodes stop
+  including them. `WALLET_RPC.send` stops every spend the node wallet builds.
+- New RPCs `sporksign` and `sporkrelay` for **offline signing**: `sporksign`
+  signs and stores a spork value on a node that is never connected and returns
+  the signed message; `sporkrelay` checks that message on an online node
+  (which holds no key) with the rules peers apply and broadcasts it.
+- New RPC `getkillswitch` shows every kill spork held, per signer, and each
+  bit's state and source. Each message comes with a proof (the raw signed
+  spork), so the app and other clients can verify kills against pinned spork
+  keys without trusting the node; `contrib/killswitch/verify.py` is the
+  reference verifier. An active kill appears in the `getnetworkinfo`
+  warnings, the Qt alert bar, `debug.log` (once per change) and
+  `-alertnotify`.
+- New options, each taking `<group>.<bit>` names (an unknown name stops the
+  node at startup):
+  - `-killswitch=0`: ignore all network kills.
+  - `-killswitchignore=<group.bit>`: ignore one network bit (repeatable).
+  - `-killswitchforce=<group.bit>`: kill one feature locally, no expiry
+    (repeatable).
+- `sporkupdate` now fails with an error giving the reason when it does not
+  sign (no `-sporkkey`, or a stored message of this key dated too far ahead).
+  It used to return null. Scripts that tested for null must check for the
+  error instead.
+- After a secure messaging kill is lifted (or expires), nodes announce their
+  message buckets to their peers again, so messages that 0.21.0 nodes sent
+  during the kill arrive without a reconnection.
+- Setting `-sporkaddr` or `-minsporkkeys` on mainnet now gives a startup
+  warning: the node then applies sporks, including kills and vetoes, with other
+  keys than the rest of the network.
+
+## New spork keys
+
+- The previous spork key is retired and replaced by **three new keys with
+  equal rights**, in this order (the veto names keys by index):
+
+  | Index | Address |
+  |-------|---------|
+  | 0 | `ofqW5u6h6cMkgTADPQM4BeiGXEtfKSq482` |
+  | 1 | `oX431wkdnzGDQSDmvvfZbRVDzyD2oJejJV` |
+  | 2 | `oZdVmQQb7cD3wps1c52kdiFsRedUK2XCC2` |
+
+  Sporks signed by a retired key are ignored without penalising the peer that
+  relays them.
+- Kill switch sporks need **any one** key; the live mask is the combination of
+  all keys' kills. Lifting a kill needs each key that set one to sign 0.
+- **Freeze bits need two keys**: `WALLET_RPC.*` (send, sendraw, protx, psbt,
+  key_io, and the Qt send dialog), `MEMPOOL_SPECIAL.prouprev`,
+  `APP.wallet_send` and `APP.escrow` apply only when two keys set them, so one
+  stolen key cannot freeze wallets. `getkillswitch` shows `min_keys` per bit.
+- **Key veto** (`SPORK_OMEGA_KILL_VETO`, ID 10199), active with three or more
+  spork keys: its value names keys by index (bit *i* = key *i* in the order of
+  `getkillswitch` `"keys"`). A key named by every other key has no kill effect
+  until one of them lifts it; a veto does not expire. Bits 48 to 55 of a veto
+  value carry the **key epoch** (`getkillswitch` `"key_epoch"`, 0 for these
+  keys): a release that changes the spork keys raises it, which voids every
+  veto signed for the old keys. Example with three keys: keys 0 and 1 each run
+  `sporkupdate SPORK_OMEGA_KILL_VETO 4` to veto key 2.
+  `contrib/killswitch/encode.py --veto 2` builds the value.
+- **Mainnet sporks are signed with the hash scheme** (as on testnet): the
+  signature covers SHA256d of the serialised id, value and time, no longer the
+  `signmessage` digest of their decimal text. Clients that verify sporks
+  (`verify.py`, omegagateway, the app) must use the new scheme on mainnet.
+- Sporks signed more than 10 minutes ahead of a node's clock are held (no
+  penalty) until they are within 10 minutes; more than 2 hours ahead they are
+  dropped, **no longer penalised** (clocks differ between nodes). Keep the
+  signing machine's clock synchronised. `sporkupdate` signs at least one
+  second after that key's previous message, so a kill and its lift may be sent
+  back to back.
+- Spork relay is bounded: IDs outside the known sporks and the kill switch
+  range are dropped, a key's message replaces its previous one in storage, and
+  one key's updates to one spork are paced (3 at once, then one per minute;
+  faster ones are held, never dropped).
+- All other sporks need **two of the three** keys.
+- On mainnet, sporks are relayed only to peers at protocol `70236` or later.
+  0.20.x nodes therefore keep their current spork values and never see the new
+  keys; they are disconnected at block 3,578,500 anyway.
+
+## Governance paused, CoinJoin removed (mainnet)
+
+- **Superblocks cannot pay from block 3,580,000**, whatever `SPORK_9` says,
+  until a later mandatory release sets a resume height. This matches the chain
+  today: there are no proposals or triggers and `SPORK_9` is off. Historical
+  superblocks remain valid.
+- Governance objects and votes are no longer accepted or relayed, the
+  masternode sync skips its governance stage, and `gobject
+  prepare|submit|vote-*` and `voteraw` are refused. `governance.dat` is kept
+  unchanged.
+- CoinJoin is removed from mainnet: `DS*` messages and `dstx` are ignored, the
+  masternode CoinJoin server does not run, the `coinjoin` RPC is refused and
+  the CoinJoin UI is hidden. Testnet, devnet and regtest are unchanged.
+
+## Script items back to 520 bytes (block 3,580,000)
+
+- **Consensus (soft fork):** from block 3,580,000 a stack item may be at most
+  520 bytes again, as before block 3,200,000. The 4096-byte limit
+  (`SCRIPT_ENABLE_LARGE_ELEMENTS`) applies only to blocks 3,200,000 to 3,579,999.
+  A scan of every mainnet block from 3,200,000 to 3,491,698 found no item over
+  520 bytes and no use of `OP_CAT`, `OP_NUM2BIN` or `OP_CHECKDATASIG`, so no
+  existing transaction or output is affected.
+- Mempool policy: transactions that use an item over 520 bytes are no longer
+  standard, from this release on (also before the fork). Peers relaying one are
+  not penalised.
+- Testnet: the same soft fork, from the rule's start (block 100), so items over
+  520 bytes were never valid on testnet; a testnet chain with such an item must
+  be reset. Devnet and regtest keep the 4096-byte consensus rule.
 
 ## SMSG network changes (protocol 70234)
 
@@ -139,6 +288,8 @@ changed.
 ## Operator notes
 
 - No reindex, no wallet upgrade and no configuration change is required.
+- `-disablegovernance` is not needed for the governance pause, and should not
+  be used: it also turns off masternode payment validation.
 - **Upgrade before block 3,578,500** (about 31 January 2027). Check that the
   system clock is synchronised.
 - Masternodes: please upgrade promptly — they carry most SMSG relay. Block

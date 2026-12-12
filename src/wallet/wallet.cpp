@@ -51,6 +51,8 @@
 
 #include <univalue.h>
 
+#include <killswitch.h>
+
 #include <evo/providertx.h>
 
 #include <llmq/instantsend.h>
@@ -3232,6 +3234,14 @@ bool CWallet::GetBudgetSystemCollateralTX(CTransactionRef& tx, uint256 hash, CAm
 
 bool CWallet::CreateTransaction(const std::vector<CRecipient>& vecSend, CTransactionRef& tx, CAmount& nFeeRet, int& nChangePosInOut, bilingual_str& error, const CCoinControl& coin_control, bool sign, int nExtraPayloadSize)
 {
+    // Network kill switch wallet freeze (a two-key bit): every spend this
+    // wallet builds goes through here (RPC, Qt, paid SMSG, anchors, room
+    // creation, ProTx and PSBT funding), so one check covers them all.
+    if (killswitch::IsKilled(killswitch::bit::WALLET_SEND)) {
+        error = Untranslated(killswitch::KilledMessage(killswitch::bit::WALLET_SEND));
+        return false;
+    }
+
     CAmount nValue = 0;
     ReserveDestination reservedest(this);
     int nChangePosRequest = nChangePosInOut;

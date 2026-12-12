@@ -6,6 +6,8 @@
 
 #include <qt/bitcoingui.h>
 
+#include <killswitch.h>
+
 #include <qt/bitcoinunits.h>
 #include <qt/clientmodel.h>
 #include <qt/createwalletdialog.h>
@@ -1477,6 +1479,10 @@ void BitcoinGUI::setNumBlocks(int count, const QDateTime& blockDate, const QStri
     if (m_node.masternodeSync().isBlockchainSynced()) {
         checkForUpdates();
     }
+    // Kill switch (GitHub hijack): hide a download link that is already shown.
+    if (labelUpdateAvailable && labelUpdateAvailable->isVisible() && killswitch::IsKilled(killswitch::bit::QT_UPDATE_CHECK)) {
+        labelUpdateAvailable->setVisible(false);
+    }
 
     // Don't word-wrap this (fixed-width) tooltip
     tooltip = QString("<nobr>") + tooltip + QString("</nobr>");
@@ -2018,6 +2024,8 @@ void BitcoinGUI::handleRestart(QStringList args)
 void BitcoinGUI::checkForUpdates()
 {
     if (m_update_manager) return; // already requested
+    // Kill switch: not requested; retried on a later tip update after the lift.
+    if (killswitch::IsKilled(killswitch::bit::QT_UPDATE_CHECK)) return;
     m_update_manager = new QNetworkAccessManager(this);
     connect(m_update_manager, &QNetworkAccessManager::finished,
             this, &BitcoinGUI::onUpdateCheckFinished);
@@ -2054,6 +2062,7 @@ void BitcoinGUI::onUpdateCheckFinished(QNetworkReply* reply)
         (rMajor == CLIENT_VERSION_MAJOR && rMinor == CLIENT_VERSION_MINOR && rBuild > CLIENT_VERSION_BUILD);
 
     if (!newerAvailable) return;
+    if (killswitch::IsKilled(killswitch::bit::QT_UPDATE_CHECK)) return;
 
     const QString releaseUrl = "https://github.com/OmegaBlockchain/omegacoin/releases/latest";
     labelUpdateAvailable->setText(

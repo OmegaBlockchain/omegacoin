@@ -145,7 +145,7 @@ Reduction interval: 498,855 blocks (~30.3% decrease per interval, applied as `re
 | Confidential SMSG funding            | 3,144,000         |
 | **Peer enforcement** (protocol 70231 required) | **3,190,000** |
 | Schnorr signatures                   | 3,200,000         |
-| Large script elements (4096 bytes)   | 3,200,000         |
+| Large script elements (4096 bytes)   | 3,200,000 – 3,579,999 (520 bytes again from 3,580,000) |
 | SMSG_ROOM transactions (type 8)      | 3,200,000         |
 | LWMA difficulty algorithm            | 3,200,000         |
 | High Performance masternodes         | 3,200,000         |
@@ -174,7 +174,8 @@ starting from the Dash 19.3 base:
 
 - **Increased Script Element Size** — Extended script element size of 4096 bytes activated at
   block 3,200,000 via `SCRIPT_ENABLE_LARGE_ELEMENTS` (up from the base 520-byte limit),
-  enabling more complex script constructions.
+  enabling more complex script constructions. Never used on mainnet; 0.21.0 ends it at block
+  3,580,000 (520 bytes again) and no longer treats such items as standard.
 
 - **Increased Standard Transaction Size** — `MAX_STANDARD_TX_SIZE` raised to 400 KB.
 

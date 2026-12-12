@@ -14,6 +14,9 @@
 #include <uint256.h>
 
 #include <array>
+#include <deque>
+#include <map>
+#include <set>
 #include <optional>
 #include <string_view>
 #include <unordered_map>
@@ -39,6 +42,22 @@ enum SporkId : int32_t {
     SPORK_21_QUORUM_ALL_CONNECTED                          = 10020,
     SPORK_23_QUORUM_POSE                                   = 10022,
 
+    // Omega network kill switch, 1-of-n OR rule (killswitch.h). Range 10100..10199 is reserved.
+    SPORK_OMEGA_KILL_SMSG_NET                              = 10100,
+    SPORK_OMEGA_KILL_SMSG_LOCAL                            = 10101,
+    SPORK_OMEGA_KILL_TROLLBOX                              = 10102,
+    SPORK_OMEGA_KILL_ROOMS                                 = 10103,
+    SPORK_OMEGA_KILL_ANCHOR                                = 10104,
+    SPORK_OMEGA_KILL_P2P_SERVICES                          = 10105,
+    SPORK_OMEGA_KILL_MEMPOOL_SPECIAL                       = 10106,
+    SPORK_OMEGA_KILL_MEMPOOL_SCRIPT                        = 10107,
+    SPORK_OMEGA_KILL_WALLET_RPC                            = 10108,
+    SPORK_OMEGA_KILL_QT                                    = 10109,
+    SPORK_OMEGA_KILL_GATEWAY                               = 10110,
+    SPORK_OMEGA_KILL_APP                                   = 10111,
+    // Veto: a key named by every other key has no kill effect (killswitch.h).
+    SPORK_OMEGA_KILL_VETO                                  = 10199,
+
     SPORK_INVALID                                          = -1,
 };
 template<> struct is_serializable_enum<SporkId> : std::true_type {};
@@ -63,7 +82,7 @@ struct CSporkDef
 };
 
 #define MAKE_SPORK_DEF(name, defaultValue) CSporkDef{name, defaultValue, #name}
-[[maybe_unused]] static constexpr std::array<CSporkDef, 7> sporkDefs = {
+[[maybe_unused]] static constexpr std::array<CSporkDef, 20> sporkDefs = {
     MAKE_SPORK_DEF(SPORK_2_INSTANTSEND_ENABLED,            4070908800ULL), // OFF
     MAKE_SPORK_DEF(SPORK_3_INSTANTSEND_BLOCK_FILTERING,    4070908800ULL), // OFF
     MAKE_SPORK_DEF(SPORK_9_SUPERBLOCKS_ENABLED,            4070908800ULL), // OFF
@@ -71,6 +90,20 @@ struct CSporkDef
     MAKE_SPORK_DEF(SPORK_19_CHAINLOCKS_ENABLED,            4070908800ULL), // OFF
     MAKE_SPORK_DEF(SPORK_21_QUORUM_ALL_CONNECTED,          4070908800ULL), // OFF
     MAKE_SPORK_DEF(SPORK_23_QUORUM_POSE,                   4070908800ULL), // OFF
+    // Kill sporks: value 0 = nothing killed. Never read them with IsSporkActive/GetSporkValue.
+    MAKE_SPORK_DEF(SPORK_OMEGA_KILL_SMSG_NET,              0),
+    MAKE_SPORK_DEF(SPORK_OMEGA_KILL_SMSG_LOCAL,            0),
+    MAKE_SPORK_DEF(SPORK_OMEGA_KILL_TROLLBOX,              0),
+    MAKE_SPORK_DEF(SPORK_OMEGA_KILL_ROOMS,                 0),
+    MAKE_SPORK_DEF(SPORK_OMEGA_KILL_ANCHOR,                0),
+    MAKE_SPORK_DEF(SPORK_OMEGA_KILL_P2P_SERVICES,          0),
+    MAKE_SPORK_DEF(SPORK_OMEGA_KILL_MEMPOOL_SPECIAL,       0),
+    MAKE_SPORK_DEF(SPORK_OMEGA_KILL_MEMPOOL_SCRIPT,        0),
+    MAKE_SPORK_DEF(SPORK_OMEGA_KILL_WALLET_RPC,            0),
+    MAKE_SPORK_DEF(SPORK_OMEGA_KILL_QT,                    0),
+    MAKE_SPORK_DEF(SPORK_OMEGA_KILL_GATEWAY,               0),
+    MAKE_SPORK_DEF(SPORK_OMEGA_KILL_APP,                   0),
+    MAKE_SPORK_DEF(SPORK_OMEGA_KILL_VETO,                  0),
 };
 #undef MAKE_SPORK_DEF
 extern std::unique_ptr<CSporkManager> sporkManager;
@@ -149,6 +182,28 @@ public:
     std::optional<CKeyID> GetSignerKeyID() const;
 
     /**
+     * Signer under the legacy message scheme, whatever this network uses. Only
+     * for recognising sporks of retired keys signed before a scheme change.
+     */
+    std::optional<CKeyID> GetLegacyMessageSignerKeyID() const;
+
+    //! The compact signature (65 bytes when valid), read only.
+    const std::vector<unsigned char>& GetSignature() const { return vchSig; }
+
+    /**
+     * Signature scheme, exposed so light clients can verify sporks themselves
+     * (getkillswitch "proof"). Same rules as Sign/CheckSignature/GetSignerKeyID:
+     * - IsHashSigned() (mainnet and testnet): compact signature over GetSignatureHash().
+     * - otherwise (regtest, devnet): compact signature over
+     *   SHA256d(ser(MESSAGE_MAGIC) || ser(GetSignedMessage())).
+     */
+    static bool IsHashSigned();
+    //! Decimal nSporkID, nValue and nTimeSigned concatenated (message-signed networks).
+    std::string GetSignedMessage() const;
+    //! The 32-byte digest the compact signature covers on this network.
+    uint256 GetSignedDigest() const;
+
+    /**
      * Relay is used to send this spork message to other peers.
      */
     void Relay(CConnman& connman) const;
@@ -176,8 +231,58 @@ private:
     std::unordered_map<SporkId, std::map<CKeyID, CSporkMessage> > mapSporksActive GUARDED_BY(cs);
 
     std::set<CKeyID> setSporkPubKeyIDs GUARDED_BY(cs);
+    //! Same keys in configured order; the kill switch veto names keys by this index.
+    std::vector<CKeyID> vSporkPubKeyIDsOrdered GUARDED_BY(cs);
+    std::set<CKeyID> setRetiredSporkPubKeyIDs GUARDED_BY(cs);
     int nMinSporkKeys GUARDED_BY(cs) {std::numeric_limits<int>::max()};
     CKey sporkPrivKey GUARDED_BY(cs);
+
+    /**
+     * Verified sporks from an active key, held instead of stored: signed more
+     * than killswitch::MAX_FUTURE_SIGNED_SECONDS ahead of adjusted time (up to
+     * SPORK_MAX_FUTURE_SECONDS), or arriving faster than the per-key pace
+     * (SPORK_UPDATE_BURST, then one per SPORK_UPDATE_INTERVAL_SECONDS).
+     * Accepted by ProcessPendingSporks. Newest per (spork, key) only: bounded
+     * by the known spork IDs times the number of keys.
+     */
+    std::map<std::pair<SporkId, CKeyID>, CSporkMessage> mapPendingSporks GUARDED_BY(cs);
+    /** Per (spork, key) update budget: tokens left and time of the last refill (GetTime). */
+    std::map<std::pair<SporkId, CKeyID>, std::pair<int, int64_t>> mapSporkUpdateBudget GUARDED_BY(cs);
+    //! Key-set epoch named by veto values (killswitch.h); bumped by a key rotation.
+    uint8_t nSporkKeyEpoch GUARDED_BY(cs){0};
+    /**
+     * Hashes of sporks held as pending or dropped without storing (retired
+     * signer). Inv announcements of them are not requested again and pushed
+     * copies are skipped before the signature recovery. FIFO, bounded.
+     */
+    std::set<uint256> setIgnoredSporkHashes GUARDED_BY(cs);
+    std::deque<uint256> dequeIgnoredSporkHashes GUARDED_BY(cs);
+    static constexpr size_t MAX_IGNORED_SPORK_HASHES = 1000;
+
+public:
+    //! Sporks signed further ahead of adjusted time than this are ignored (never stored or held, no ban).
+    static constexpr int64_t SPORK_MAX_FUTURE_SECONDS = 2 * 60 * 60;
+    //! Per (spork, key): this many updates at once, then one per SPORK_UPDATE_INTERVAL_SECONDS; the rest are held.
+    static constexpr int SPORK_UPDATE_BURST = 3;
+    static constexpr int64_t SPORK_UPDATE_INTERVAL_SECONDS = 60;
+
+private:
+    void RememberIgnoredSporkHash(const uint256& hash) EXCLUSIVE_LOCKS_REQUIRED(cs);
+
+    //! True when keyIDSigner has no stored message for this spork signed at the same time or later.
+    bool IsNewerThanStored(const CSporkMessage& spork, const CKeyID& keyIDSigner) const EXCLUSIVE_LOCKS_REQUIRED(cs);
+    /**
+     * Stores a verified spork that IsNewerThanStored. The message it replaces
+     * is dropped from mapSporksByHash and remembered as ignored, so storage
+     * stays at one message per (spork, key).
+     */
+    void StoreLocked(const CSporkMessage& spork, const CKeyID& keyIDSigner, const std::string& strLogMsg) EXCLUSIVE_LOCKS_REQUIRED(cs);
+    //! Consume one update for (spork, key) at nNow; false when its pace is used up.
+    bool TakeUpdateToken(const std::pair<SporkId, CKeyID>& key, int64_t nNow) EXCLUSIVE_LOCKS_REQUIRED(cs);
+    //! Hold a verified spork for ProcessPendingSporks (newest per (spork, key)).
+    void HoldPending(const CSporkMessage& spork, const CKeyID& keyIDSigner, const uint256& hash) EXCLUSIVE_LOCKS_REQUIRED(cs);
+    //! Signed by a retired key, under this network's scheme or the legacy message scheme.
+    bool IsRetiredSigner(const CSporkMessage& spork, const std::optional<CKeyID>& opt_keyIDSigner) const EXCLUSIVE_LOCKS_REQUIRED(cs);
 
     /**
      * SporkValueIfActive is used to get the value agreed upon by the majority
@@ -252,10 +357,26 @@ public:
     void ProcessGetSporks(CNode& peer, CConnman& connman) LOCKS_EXCLUDED(cs);
 
     /**
-     * UpdateSpork is used by the spork RPC command to set a new spork value, sign
-     * and broadcast the spork message.
+     * SignSpork signs a new value with the key from SetPrivKey and stores it
+     * here, without relaying it (offline signing: sporksign RPC). Signed at
+     * max(now, this key's latest stored or held message + 1). std::nullopt and
+     * strError on failure.
      */
-    bool UpdateSpork(SporkId nSporkID, SporkValue nValue, CConnman& connman) LOCKS_EXCLUDED(cs);
+    std::optional<CSporkMessage> SignSpork(SporkId nSporkID, SporkValue nValue, std::string& strError) LOCKS_EXCLUDED(cs);
+
+    /**
+     * RelaySignedSpork checks a spork signed elsewhere (sporkrelay RPC) with
+     * the rules peers apply, stores it and relays it. No pace limit: local
+     * operator action. Returns an error text, empty on success.
+     */
+    std::string RelaySignedSpork(const CSporkMessage& spork, CConnman& connman) LOCKS_EXCLUDED(cs);
+
+    /**
+     * UpdateSpork is used by the spork RPC command to set a new spork value, sign
+     * and broadcast the spork message. On failure the reason goes to strErrorRet
+     * when given.
+     */
+    bool UpdateSpork(SporkId nSporkID, SporkValue nValue, CConnman& connman, std::string* strErrorRet = nullptr) LOCKS_EXCLUDED(cs);
 
     /**
      * IsSporkActive returns a bool for time-based sporks, and should be used
@@ -289,6 +410,25 @@ public:
     std::optional<CSporkMessage> GetSporkByHash(const uint256& hash) const LOCKS_EXCLUDED(cs);
 
     /**
+     * HaveSporkHash is true for a spork that is stored, held as pending or was
+     * dropped on purpose: no need to request it from peers (AlreadyHave).
+     */
+    bool HaveSporkHash(const uint256& hash) const LOCKS_EXCLUDED(cs);
+
+    /**
+     * ProcessPendingSporks accepts held sporks that are now inside the time
+     * window and within their key's pace (same rules as ProcessSpork),
+     * refreshes the kill switch and relays them. Run periodically.
+     */
+    void ProcessPendingSporks(CConnman& connman) LOCKS_EXCLUDED(cs);
+
+    //! Number of held sporks (tests).
+    size_t PendingSporkCount() const LOCKS_EXCLUDED(cs);
+
+    //! True for an ID in sporkDefs or in the kill switch range 10100..10199. Others are never stored.
+    static bool IsKnownSporkId(SporkId nSporkID);
+
+    /**
      * SetSporkAddress is used to set a public key ID which will be used to
      * verify spork signatures.
      *
@@ -305,6 +445,31 @@ public:
      * keys, and for obvious reasons cannot be larger than that number.
      */
     bool SetMinSporkKeys(int minSporkKeys) LOCKS_EXCLUDED(cs);
+
+    /**
+     * SetRetiredSporkAddress adds a former spork address. Sporks signed by it are
+     * dropped silently (no ban), so peers still relaying them during a key
+     * rotation are not disconnected. Fails if the address is an active spork address.
+     */
+    bool SetRetiredSporkAddress(const std::string& strAddress) LOCKS_EXCLUDED(cs);
+
+    /**
+     * GetSporkMessagesInRange returns, for every spork ID in [first, last] that
+     * has stored messages, each signer's latest message. Read only; used by the
+     * kill switch, which applies its own 1-of-n rule per signer.
+     */
+    std::map<int32_t, std::vector<std::pair<CKeyID, CSporkMessage>>> GetSporkMessagesInRange(int32_t first, int32_t last) const LOCKS_EXCLUDED(cs);
+
+    /**
+     * GetSporkKeyIDs returns the active spork keys in the order they were
+     * configured (vSporkAddresses or -sporkaddr). Kill switch veto indices refer
+     * to this order.
+     */
+    std::vector<CKeyID> GetSporkKeyIDs() const LOCKS_EXCLUDED(cs);
+
+    //! Key-set epoch (CChainParams::SporkKeyEpoch) that veto values must name.
+    void SetSporkKeyEpoch(uint8_t nEpoch) LOCKS_EXCLUDED(cs);
+    uint8_t GetSporkKeyEpoch() const LOCKS_EXCLUDED(cs);
 
     /**
      * SetPrivKey is used to set a spork key to enable setting / signing of

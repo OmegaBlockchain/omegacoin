@@ -37,16 +37,19 @@ BITCOIN_TEST_SUITE = \
   test/main.cpp \
   $(TEST_UTIL_H)
 
+# Same library order as test_dash: the wallet and SMSG libraries refer to the
+# server and common ones, and SMSG needs the wallet.
 FUZZ_SUITE_LD_COMMON = \
- $(LIBBITCOIN_SERVER) \
- $(LIBBITCOIN_COMMON) \
- $(LIBBITCOIN_UTIL) \
  $(LIBTEST_FUZZ) \
  $(LIBTEST_UTIL) \
+ $(LIBBITCOIN_WALLET) \
+ $(LIBBITCOIN_SERVER) \
+ $(LIBBITCOIN_SMSG) \
+ $(LIBBITCOIN_CLI) \
+ $(LIBBITCOIN_COMMON) \
+ $(LIBBITCOIN_UTIL) \
  $(LIBBITCOIN_CONSENSUS) \
  $(LIBBITCOIN_CRYPTO) \
- $(LIBBITCOIN_WALLET) \
- $(LIBBITCOIN_CLI) \
  $(LIBDASHBLS) \
  $(BDB_LIBS) \
  $(SQLITE_LIBS) \
@@ -56,6 +59,7 @@ FUZZ_SUITE_LD_COMMON = \
  $(BOOST_LIBS) \
  $(LIBMEMENV) \
  $(LIBSECP256K1) \
+ $(LIBBITCOIN_SMSG) \
  $(EVENT_LIBS) \
  $(EVENT_PTHREADS_LIBS) \
  $(GMP_LIBS) \
@@ -108,6 +112,8 @@ BITCOIN_TESTS =\
   test/hash_tests.cpp \
   test/key_io_tests.cpp \
   test/key_tests.cpp \
+  test/killswitch_tests.cpp \
+  test/killswitch_hardening_tests.cpp \
   test/lcg.h \
   test/limitedmap_tests.cpp \
   test/llmq_dkg_tests.cpp \
@@ -252,6 +258,7 @@ test_fuzz_fuzz_SOURCES = \
   test/fuzz/hex.cpp \
   test/fuzz/http_request.cpp \
   test/fuzz/integer.cpp \
+  test/fuzz/killswitch.cpp \
   test/fuzz/key.cpp \
   test/fuzz/key_io.cpp \
   test/fuzz/kitchen_sink.cpp \

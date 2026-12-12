@@ -142,7 +142,7 @@ void CMasternodeSync::ProcessTick()
 
     // gradually request the rest of the votes after sync finished
     if(IsSynced()) {
-        governance->RequestGovernanceObjectVotes(vNodesCopy, connman);
+        if (!IsGovernanceNetworkPaused()) governance->RequestGovernanceObjectVotes(vNodesCopy, connman);
         connman.ReleaseNodeVector(vNodesCopy);
         return;
     }
@@ -218,7 +218,8 @@ void CMasternodeSync::ProcessTick()
             // GOVOBJ : SYNC GOVERNANCE ITEMS FROM OUR PEERS
 
             if(nCurrentAsset == MASTERNODE_SYNC_GOVERNANCE) {
-                if (fDisableGovernance) {
+                // Governance paused (0.21.0 mainnet): skip the stage, there is nothing to sync.
+                if (fDisableGovernance || IsGovernanceNetworkPaused()) {
                     SwitchToNextAsset();
                     connman.ReleaseNodeVector(vNodesCopy);
                     return;

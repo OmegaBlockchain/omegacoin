@@ -9,6 +9,8 @@
 
 #include <qt/walletmodel.h>
 
+#include <killswitch.h>
+
 #include <qt/addresstablemodel.h>
 #include <qt/guiconstants.h>
 #include <qt/optionsmodel.h>
@@ -171,6 +173,12 @@ bool WalletModel::validateAddress(const QString &address)
 
 WalletModel::SendCoinsReturn WalletModel::prepareTransaction(WalletModelTransaction &transaction, const CCoinControl& coinControl)
 {
+    if (killswitch::IsKilled(killswitch::bit::WALLET_SEND)) {
+        Q_EMIT message(tr("Send Coins"), QString::fromStdString(killswitch::KilledMessage(killswitch::bit::WALLET_SEND)),
+            CClientUIInterface::MSG_ERROR);
+        return TransactionCreationFailed;
+    }
+
     CAmount total = 0;
     bool fSubtractFeeFromAmount = false;
     QList<SendCoinsRecipient> recipients = transaction.getRecipients();
@@ -258,6 +266,13 @@ WalletModel::SendCoinsReturn WalletModel::prepareTransaction(WalletModelTransact
 
 WalletModel::SendCoinsReturn WalletModel::sendCoins(WalletModelTransaction &transaction, bool fIsCoinJoin)
 {
+    // Re-checked here: a kill may arrive while the confirmation dialog is open.
+    if (killswitch::IsKilled(killswitch::bit::WALLET_SEND)) {
+        Q_EMIT message(tr("Send Coins"), QString::fromStdString(killswitch::KilledMessage(killswitch::bit::WALLET_SEND)),
+            CClientUIInterface::MSG_ERROR);
+        return TransactionCreationFailed;
+    }
+
     QByteArray transaction_array; /* store serialized transaction */
 
     {

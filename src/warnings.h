@@ -12,6 +12,8 @@ void SetMiscWarning(const std::string& strWarning);
 void SetfLargeWorkForkFound(bool flag);
 bool GetfLargeWorkForkFound();
 void SetfLargeWorkInvalidChainFound(bool flag);
+/** Set the network kill switch warning (empty clears it). See killswitch.h. */
+void SetKillSwitchWarning(const std::string& strWarning);
 /** Format a string that describes several potential problems detected by the core.
  * @param[in] verbose bool
  * - if true, get all warnings, translated (where possible), separated by <hr />

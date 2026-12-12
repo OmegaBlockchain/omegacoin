@@ -37,6 +37,7 @@
 #include <list>
 #include <memory>
 
+#include <killswitch.h>
 #include <spork.h>
 #include <governance/governance.h>
 #include <masternode/sync.h>
@@ -1363,6 +1364,9 @@ bool static AlreadyHave(const CInv& inv, const CTxMemPool& mempool, const LLMQCo
                                         llmq_ctx.isman->IsWaitingForTx(inv.hash) ||
                                         llmq_ctx.isman->IsLocked(inv.hash);
 
+            // CoinJoin removed on this network: never request DSTX.
+            if (inv.type == MSG_DSTX && Params().CoinJoinDisabled()) return true;
+
             return (!fIgnoreRecentRejects && recentRejects->contains(inv.hash)) ||
                    (inv.type == MSG_DSTX && static_cast<bool>(CCoinJoin::GetDSTX(inv.hash))) ||
                    mempool.exists(inv.hash) ||
@@ -1384,11 +1388,13 @@ bool static AlreadyHave(const CInv& inv, const CTxMemPool& mempool, const LLMQCo
 
     case MSG_SPORK:
         {
-            return sporkManager->GetSporkByHash(inv.hash).has_value();
+            return sporkManager->HaveSporkHash(inv.hash);
         }
 
     case MSG_GOVERNANCE_OBJECT:
     case MSG_GOVERNANCE_OBJECT_VOTE:
+        // Governance paused: never request objects or votes.
+        if (IsGovernanceNetworkPaused()) return true;
         return ! governance->ConfirmInventoryRequest(inv);
 
     case MSG_QUORUM_FINAL_COMMITMENT:
@@ -1541,7 +1547,7 @@ void static ProcessGetBlockData(CNode& pfrom, const CChainParams& chainparams, c
             else if (inv.type == MSG_FILTERED_BLOCK) {
                 bool sendMerkleBlock = false;
                 CMerkleBlock merkleBlock;
-                if (!pfrom.m_block_relay_only_peer) {
+                if (!pfrom.m_block_relay_only_peer && !killswitch::IsKilled(killswitch::bit::P2P_BLOOM)) {
                     LOCK(pfrom.m_tx_relay->cs_filter);
                     if (pfrom.m_tx_relay->pfilter) {
                         sendMerkleBlock = true;
@@ -1686,14 +1692,15 @@ void static ProcessGetData(CNode& pfrom, const CChainParams& chainparams, CConnm
                 mempool.RemoveUnbroadcastTx(inv.hash);
             }
 
-            if (!push && inv.type == MSG_SPORK) {
+            if (!push && inv.type == MSG_SPORK && pfrom.nVersion >= Params().SporkMinPeerProtoVersion()) {
                 if (auto opt_spork = sporkManager->GetSporkByHash(inv.hash)) {
                     connman.PushMessage(&pfrom, msgMaker.Make(NetMsgType::SPORK, *opt_spork));
                     push = true;
                 }
             }
 
-            if (!push && inv.type == MSG_GOVERNANCE_OBJECT) {
+            const bool fGovPaused = (inv.type == MSG_GOVERNANCE_OBJECT || inv.type == MSG_GOVERNANCE_OBJECT_VOTE) && IsGovernanceNetworkPaused();
+            if (!push && !fGovPaused && inv.type == MSG_GOVERNANCE_OBJECT) {
                 CDataStream ss(SER_NETWORK, pfrom.GetSendVersion());
                 bool topush = false;
                 if (governance->HaveObjectForHash(inv.hash)) {
@@ -1708,7 +1715,7 @@ void static ProcessGetData(CNode& pfrom, const CChainParams& chainparams, CConnm
                 }
             }
 
-            if (!push && inv.type == MSG_GOVERNANCE_OBJECT_VOTE) {
+            if (!push && !fGovPaused && inv.type == MSG_GOVERNANCE_OBJECT_VOTE) {
                 CDataStream ss(SER_NETWORK, pfrom.GetSendVersion());
                 bool topush = false;
                 if (governance->HaveVoteForHash(inv.hash)) {
@@ -2216,7 +2223,11 @@ bool PeerLogicValidation::ProcessOrphanTx(NodeId node_id)
             LogPrint(BCLog::MEMPOOL, "   removed orphan tx %s\n", orphanHash.ToString());
             assert(IsTransactionReason(orphan_state.GetReason()));
             assert(recentRejects);
-            recentRejects->insert(orphanHash);
+            // Kill switch refusals are temporary: keep them out of recentRejects
+            // so the transaction is fetched again promptly after a lift.
+            if (!killswitch::IsKillSwitchReject(orphan_state.GetRejectReason())) {
+                recentRejects->insert(orphanHash);
+            }
             m_orphanage.EraseTx(orphanHash);
             m_mempool.check(&::ChainstateActive().CoinsTip());
             break;
@@ -2821,8 +2832,10 @@ void PeerLogicValidation::ProcessMessage(
         }
 
         if (!fBlocksOnly) {
-            // Tell our peer that he should send us CoinJoin queue messages
-            m_connman.PushMessage(&pfrom, msgMaker.Make(NetMsgType::SENDDSQUEUE, true));
+            // Tell our peer that he should send us CoinJoin queue messages (not where CoinJoin is removed)
+            if (!chainparams.CoinJoinDisabled()) {
+                m_connman.PushMessage(&pfrom, msgMaker.Make(NetMsgType::SENDDSQUEUE, true));
+            }
             // Tell our peer that he should send us intra-quorum messages
             if (llmq::utils::IsWatchQuorumsEnabled() && m_connman.IsMasternodeQuorumNode(&pfrom)) {
                 m_connman.PushMessage(&pfrom, msgMaker.Make(NetMsgType::QWATCH));
@@ -3293,6 +3306,9 @@ void PeerLogicValidation::ProcessMessage(
     }
 
     if (msg_type == NetMsgType::TX || msg_type == NetMsgType::DSTX || msg_type == NetMsgType::LEGACYTXLOCKREQUEST) {
+        // Checked before parsing. Dropped silently: no ban, no reply.
+        if (msg_type == NetMsgType::DSTX && chainparams.CoinJoinDisabled()) return;
+        if (msg_type == NetMsgType::LEGACYTXLOCKREQUEST && killswitch::IsKilled(killswitch::bit::P2P_LEGACY_TXLOCK)) return;
         CTransactionRef ptx;
         CCoinJoinBroadcastTx dstx;
         int nInvType = MSG_TX;
@@ -3390,7 +3406,11 @@ void PeerLogicValidation::ProcessMessage(
         } else {
             assert(IsTransactionReason(state.GetReason()));
             assert(recentRejects);
-            recentRejects->insert(tx.GetHash());
+            // Kill switch refusals are temporary: keep them out of recentRejects
+            // so the transaction is fetched again promptly after a lift.
+            if (!killswitch::IsKillSwitchReject(state.GetRejectReason())) {
+                recentRejects->insert(tx.GetHash());
+            }
             if (RecursiveDynamicUsage(*ptx) < 100000) {
                 AddToCompactExtraTransactions(ptx);
             }
@@ -3839,6 +3859,7 @@ void PeerLogicValidation::ProcessMessage(
     }
 
     if (msg_type == NetMsgType::MEMPOOL) {
+        if (killswitch::IsKilled(killswitch::bit::P2P_MEMPOOL_MSG)) return;
         if (!(pfrom.GetLocalServices() & NODE_BLOOM) && !pfrom.HasPermission(PF_MEMPOOL))
         {
             if (!pfrom.HasPermission(PF_NOBAN))
@@ -3941,6 +3962,7 @@ void PeerLogicValidation::ProcessMessage(
     }
 
     if (msg_type == NetMsgType::FILTERLOAD) {
+        if (killswitch::IsKilled(killswitch::bit::P2P_BLOOM)) return;
         CBloomFilter filter;
         vRecv >> filter;
 
@@ -3960,6 +3982,7 @@ void PeerLogicValidation::ProcessMessage(
     }
 
     if (msg_type == NetMsgType::FILTERADD) {
+        if (killswitch::IsKilled(killswitch::bit::P2P_BLOOM)) return;
         std::vector<unsigned char> vData;
         vRecv >> vData;
 
@@ -3984,6 +4007,7 @@ void PeerLogicValidation::ProcessMessage(
     }
 
     if (msg_type == NetMsgType::FILTERCLEAR) {
+        if (killswitch::IsKilled(killswitch::bit::P2P_BLOOM)) return;
         if (pfrom.m_block_relay_only_peer) {
             return;
         }
@@ -3996,6 +4020,7 @@ void PeerLogicValidation::ProcessMessage(
     }
 
     if (msg_type == NetMsgType::GETMNLISTDIFF) {
+        if (killswitch::IsKilled(killswitch::bit::P2P_MNLISTDIFF)) return;
         CGetSimplifiedMNListDiff cmd;
         vRecv >> cmd;
 
@@ -4013,16 +4038,19 @@ void PeerLogicValidation::ProcessMessage(
     }
 
     if (msg_type == NetMsgType::GETCFILTERS) {
+        if (killswitch::IsKilled(killswitch::bit::P2P_CFILTERS)) return;
         ProcessGetCFilters(pfrom, vRecv, chainparams, m_connman);
         return;
     }
 
     if (msg_type == NetMsgType::GETCFHEADERS) {
+        if (killswitch::IsKilled(killswitch::bit::P2P_CFILTERS)) return;
         ProcessGetCFHeaders(pfrom, vRecv, chainparams, m_connman);
         return;
     }
 
     if (msg_type == NetMsgType::GETCFCHECKPT) {
+        if (killswitch::IsKilled(killswitch::bit::P2P_CFILTERS)) return;
         ProcessGetCFCheckPt(pfrom, vRecv, chainparams, m_connman);
         return;
     }
@@ -4036,6 +4064,7 @@ void PeerLogicValidation::ProcessMessage(
     }
 
     if (msg_type == NetMsgType::GETQUORUMROTATIONINFO) {
+        if (killswitch::IsKilled(killswitch::bit::P2P_QROTATION)) return;
         llmq::CGetQuorumRotationInfo cmd;
         vRecv >> cmd;
 
@@ -4096,13 +4125,16 @@ void PeerLogicValidation::ProcessMessage(
     if (found)
     {
         //probably one the extensions
+        // CoinJoin removed on this network: all DS* messages are ignored (no ban).
+        if (!chainparams.CoinJoinDisabled()) {
 #ifdef ENABLE_WALLET
-        coinJoinClientQueueManager->ProcessMessage(pfrom, msg_type, vRecv);
-        for (auto& pair : coinJoinClientManagers) {
-            pair.second->ProcessMessage(pfrom, m_connman, m_mempool, msg_type, vRecv);
-        }
+            coinJoinClientQueueManager->ProcessMessage(pfrom, msg_type, vRecv);
+            for (auto& pair : coinJoinClientManagers) {
+                pair.second->ProcessMessage(pfrom, m_connman, m_mempool, msg_type, vRecv);
+            }
 #endif // ENABLE_WALLET
-        coinJoinServer->ProcessMessage(pfrom, msg_type, vRecv);
+            coinJoinServer->ProcessMessage(pfrom, msg_type, vRecv);
+        }
         sporkManager->ProcessMessage(pfrom, m_connman, msg_type, vRecv);
         ::masternodeSync->ProcessMessage(pfrom, msg_type, vRecv);
         governance->ProcessMessage(pfrom, m_connman, msg_type, vRecv);
@@ -4119,6 +4151,10 @@ void PeerLogicValidation::ProcessMessage(
 
     // Route smsg* commands to the secure messaging module
     if (msg_type.size() > 4 && msg_type.substr(0, 4) == "smsg") {
+        if (killswitch::IsKilled(killswitch::bit::SMSG_NET_ALL)) {
+            smsg::RememberHandshakeDroppedByKill(&pfrom, msg_type); // dropped, but the handshake is kept
+            return;
+        }
         smsgModule.ReceiveData(&pfrom, msg_type, vRecv);
         return;
     }
@@ -4799,6 +4835,10 @@ bool PeerLogicValidation::SendMessages(CNode* pto)
                     if (!pto->m_tx_relay->fRelayTxes) pto->m_tx_relay->setInventoryTxToSend.clear();
                 }
 
+                // Kill switch P2P_BLOOM: a filter loaded before the kill is not evaluated;
+                // peers with a filter get no transaction invs while the kill lasts.
+                const bool fBloomKilled = killswitch::IsKilled(killswitch::bit::P2P_BLOOM);
+
                 // Respond to BIP35 mempool requests
                 if (fSendTrickle && pto->m_tx_relay->fSendMempool) {
                     auto vtxinfo = m_mempool.infoAll();
@@ -4810,7 +4850,7 @@ bool PeerLogicValidation::SendMessages(CNode* pto)
                     for (const auto& txinfo : vtxinfo) {
                         const uint256& hash = txinfo.tx->GetHash();
                         pto->m_tx_relay->setInventoryTxToSend.erase(hash);
-                        if (pto->m_tx_relay->pfilter && !pto->m_tx_relay->pfilter->IsRelevantAndUpdate(*txinfo.tx)) continue;
+                        if (pto->m_tx_relay->pfilter && (fBloomKilled || !pto->m_tx_relay->pfilter->IsRelevantAndUpdate(*txinfo.tx))) continue;
 
                         int nInvType = CCoinJoin::GetDSTX(hash) ? MSG_DSTX : MSG_TX;
                         queueAndMaybePushInv(CInv(nInvType, hash));
@@ -4865,7 +4905,7 @@ bool PeerLogicValidation::SendMessages(CNode* pto)
                         if (!txinfo.tx) {
                             continue;
                         }
-                        if (pto->m_tx_relay->pfilter && !pto->m_tx_relay->pfilter->IsRelevantAndUpdate(*txinfo.tx)) continue;
+                        if (pto->m_tx_relay->pfilter && (fBloomKilled || !pto->m_tx_relay->pfilter->IsRelevantAndUpdate(*txinfo.tx))) continue;
                         // Send
                         nRelayedTransactions++;
                         {
@@ -5099,7 +5139,7 @@ bool PeerLogicValidation::SendMessages(CNode* pto)
         }
     } // release cs_main
 
-    if (smsg::fSecMsgEnabled && !pto->fFeeler) {
+    if (smsg::fSecMsgEnabled && !pto->fFeeler && !killswitch::IsKilled(killswitch::bit::SMSG_NET_ALL)) {
         smsgModule.SendData(pto, true);
     }
 

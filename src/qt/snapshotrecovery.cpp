@@ -49,12 +49,57 @@ static const char* BLOCKCHAIN_DIRS[] = {"blocks", "chainstate", "evodb", "indexe
 static const char* BLOCKCHAIN_DELETE_DIRS[] = {"database", "sporks", NULL};
 static const char* OPTIONAL_BLOCKCHAIN_DIRS[] = {"zerocoin", NULL};
 
-static const unsigned char SNAPSHOT_SHA256[CSHA256::OUTPUT_SIZE] = {
-    0x85, 0xb7, 0x2a, 0xd8, 0x99, 0x56, 0x3f, 0x01,
-    0x21, 0x42, 0x3c, 0xe2, 0xd3, 0xfb, 0xa8, 0xeb,
-    0xbc, 0xed, 0x6b, 0xff, 0x06, 0x4e, 0x3c, 0x09,
-    0x2c, 0xd2, 0xca, 0xd2, 0xf1, 0xbe, 0x8e, 0x4e
+struct KnownSnapshot {
+    unsigned char sha256[CSHA256::OUTPUT_SIZE];
+    qint64 size; // bytes; 0 if not recorded
 };
+
+// Snapshots this build trusts, newest first. Entry 0 is the current snapshot,
+// the one SNAPSHOT_URL is expected to serve. Older entries stay listed so a
+// snapshot the user already holds (or an older one the server still serves)
+// is recognised as genuine, only outdated. To publish a new snapshot, insert
+// it as entry 0 and keep the rest. List only snapshots whose tip lies on the
+// valid chain under this build's consensus rules.
+static const KnownSnapshot KNOWN_SNAPSHOTS[] = {
+    // 2026-12-13
+    {{0xb4, 0xc9, 0x5d, 0xfa, 0x46, 0xf2, 0x29, 0x4a,
+      0xa8, 0xdb, 0xc3, 0xe3, 0x7f, 0xfb, 0x8a, 0x05,
+      0x0b, 0xf8, 0x6b, 0xba, 0xca, 0xff, 0x8b, 0x7d,
+      0xd8, 0xf0, 0x06, 0x34, 0xba, 0xc0, 0xad, 0x4a},
+     2183462308LL},
+    // 2026-05-11 (pinned by 0.20.9)
+    {{0x85, 0xb7, 0x2a, 0xd8, 0x99, 0x56, 0x3f, 0x01,
+      0x21, 0x42, 0x3c, 0xe2, 0xd3, 0xfb, 0xa8, 0xeb,
+      0xbc, 0xed, 0x6b, 0xff, 0x06, 0x4e, 0x3c, 0x09,
+      0x2c, 0xd2, 0xca, 0xd2, 0xf1, 0xbe, 0x8e, 0x4e},
+     0},
+};
+static const size_t KNOWN_SNAPSHOT_COUNT = sizeof(KNOWN_SNAPSHOTS) / sizeof(KNOWN_SNAPSHOTS[0]);
+static_assert(sizeof(KNOWN_SNAPSHOTS) / sizeof(KNOWN_SNAPSHOTS[0]) >= 1, "at least the current snapshot must be listed");
+
+enum class SnapshotMatch {
+    Current,    // entry 0: the latest snapshot this build knows
+    Historical, // an older listed snapshot: genuine, but outdated
+    Unknown     // not listed: newer than this build, damaged, or not genuine
+};
+
+static SnapshotMatch MatchKnownSnapshot(const unsigned char* digest)
+{
+    for (size_t i = 0; i < KNOWN_SNAPSHOT_COUNT; ++i) {
+        if (std::memcmp(digest, KNOWN_SNAPSHOTS[i].sha256, CSHA256::OUTPUT_SIZE) == 0)
+            return i == 0 ? SnapshotMatch::Current : SnapshotMatch::Historical;
+    }
+    return SnapshotMatch::Unknown;
+}
+
+// Shown whenever a snapshot matches no listed hash.
+static QString UnknownSnapshotError()
+{
+    return QCoreApplication::translate("SnapshotRecoveryDialog",
+        "Snapshot verification failed: the file does not match any snapshot known to this wallet version. "
+        "Either this wallet is outdated, or the file is damaged or not genuine. "
+        "Please update Omega Core to the latest version from https://omegablockchain.net and try again.");
+}
 
 static QString SRTr(const char* sourceText)
 {
@@ -75,6 +120,7 @@ public:
         Progress,
         CancelLocked,
         OldSnapshotFound,
+        HistoricalSnapshotFound,
         Finished
     };
 
@@ -587,10 +633,34 @@ protected:
                 postStatus(SRTr("Verifying cached snapshot..."));
                 postProgress(40);
                 QString verifyError;
-                if (verifyDownload(tempCopyPath, verifyError)) {
+                SnapshotMatch match = SnapshotMatch::Unknown;
+                const bool readable = verifyDownload(tempCopyPath, verifyError, match);
+                if (readable && match == SnapshotMatch::Current) {
                     zipPath = tempCopyPath;
                     reusedExisting = true;
+                } else if (readable && match == SnapshotMatch::Historical) {
+                    // Genuine but outdated: the user chooses between a quick
+                    // restore (the node then syncs the missing blocks) and a
+                    // fresh download of the latest snapshot.
+                    LogPrintf("SnapshotRecovery: cached snapshot is an older known snapshot\n");
+                    postHistoricalSnapshotFound();
+                    m_decisionSemaphore->acquire();
+                    if (isCancelRequested()) {
+                        QFile::remove(tempCopyPath);
+                        finishCancelled();
+                        return;
+                    }
+                    if (m_userDecision->loadAcquire() != 0) {
+                        zipPath = tempCopyPath;
+                        reusedExisting = true;
+                        postStatus(SRTr("Using the saved older snapshot..."));
+                    } else {
+                        QFile::remove(tempCopyPath);
+                        QFile::remove(persistentZipPath);
+                    }
                 } else {
+                    if (readable)
+                        verifyError = UnknownSnapshotError();
                     LogPrintf("SnapshotRecovery: cached snapshot rejected: %s\n", verifyError.toStdString());
                     QFile::remove(tempCopyPath);
                     postOldSnapshotFound();
@@ -630,10 +700,24 @@ protected:
             }
             postStatus(SRTr("Verifying checksum..."));
             postProgress(80);
-            if (!verifyDownload(zipPath, error)) {
+            SnapshotMatch match = SnapshotMatch::Unknown;
+            if (!verifyDownload(zipPath, error, match)) {
                 QFile::remove(zipPath);
                 finish(false, error);
                 return;
+            }
+            if (match == SnapshotMatch::Unknown) {
+                LogPrintf("SnapshotRecovery: SHA256 matches no known snapshot\n");
+                QFile::remove(zipPath);
+                finish(false, UnknownSnapshotError());
+                return;
+            }
+            if (match == SnapshotMatch::Historical) {
+                // The server still serves an older snapshot than this build
+                // knows. It is genuine and downloading again would fetch the
+                // same file, so use it; the node syncs the missing blocks.
+                LogPrintf("SnapshotRecovery: server snapshot is an older known snapshot, using it\n");
+                postStatus(SRTr("The server snapshot is older than expected but genuine; using it..."));
             }
         }
 
@@ -731,6 +815,11 @@ private:
     void postOldSnapshotFound()
     {
         QCoreApplication::postEvent(m_receiver, new SnapshotRecoveryEvent(SnapshotRecoveryEvent::OldSnapshotFound, QString(), -1, false, false));
+    }
+
+    void postHistoricalSnapshotFound()
+    {
+        QCoreApplication::postEvent(m_receiver, new SnapshotRecoveryEvent(SnapshotRecoveryEvent::HistoricalSnapshotFound, QString(), -1, false, false));
     }
 
     void finish(bool success, const QString& message, const QString& zipPath = QString())
@@ -837,7 +926,8 @@ private:
                     error = SRTr("Download exceeded the maximum allowed size.");
                     return false;
                 }
-                postProgress(static_cast<int>(std::min(74LL, (written * 74LL) / MIN_SNAPSHOT_BYTES)));
+                const qint64 expected = KNOWN_SNAPSHOTS[0].size > 0 ? KNOWN_SNAPSHOTS[0].size : MIN_SNAPSHOT_BYTES;
+                postProgress(static_cast<int>(std::min(74LL, (written * 74LL) / expected)));
                 postStatus(SRTr("Downloading snapshot: %1 MB").arg(written / (1024 * 1024)));
             }
 
@@ -859,8 +949,12 @@ private:
         return false;
     }
 
-    bool verifyDownload(const QString& zipPath, QString& error)
+    // Hashes the file and reports which known snapshot it is. Returns false only
+    // when the file cannot be checked (size, I/O); a hash that matches nothing
+    // returns true with match == Unknown, and the caller decides.
+    bool verifyDownload(const QString& zipPath, QString& error, SnapshotMatch& match)
     {
+        match = SnapshotMatch::Unknown;
         QFileInfo fi(zipPath);
         if (!fi.exists() || fi.size() <= MIN_SNAPSHOT_BYTES) {
             error = SRTr("Snapshot verification failed: unexpected size.");
@@ -885,11 +979,7 @@ private:
 
         unsigned char digest[CSHA256::OUTPUT_SIZE];
         ctx.Finalize(digest);
-        if (std::memcmp(digest, SNAPSHOT_SHA256, CSHA256::OUTPUT_SIZE) != 0) {
-            LogPrintf("SnapshotRecovery: SHA256 mismatch\n");
-            error = SRTr("Snapshot verification failed: checksum mismatch.");
-            return false;
-        }
+        match = MatchKnownSnapshot(digest);
         return true;
     }
 
@@ -1086,11 +1176,31 @@ bool SnapshotRecoveryDialog::event(QEvent* event)
     } else if (recoveryEvent->kind == SnapshotRecoveryEvent::OldSnapshotFound) {
         QMessageBox::StandardButton reply = QMessageBox::question(
             this,
-            SRTr("Existing snapshot outdated"),
-            SRTr("Existing snapshot is not the latest one. Do you want to delete it?"),
+            SRTr("Saved snapshot not recognised"),
+            SRTr("The saved snapshot file does not match any snapshot known to this wallet version. "
+                 "It may be newer than this wallet, damaged or not genuine, and will not be used.\n\n"
+                 "Delete it? (No keeps it as omegasnapshotold.zip.) The latest snapshot will then be downloaded."),
             QMessageBox::Yes | QMessageBox::No,
             QMessageBox::Yes);
         m_userDecision.storeRelease(reply == QMessageBox::Yes ? 1 : 0);
+        m_decisionSemaphore.release();
+    } else if (recoveryEvent->kind == SnapshotRecoveryEvent::HistoricalSnapshotFound) {
+        if (m_cancelRequested.loadAcquire()) {
+            // Cancel already released the worker; it will finish as cancelled.
+            return true;
+        }
+        QMessageBox box(this);
+        box.setIcon(QMessageBox::Question);
+        box.setWindowTitle(SRTr("Older snapshot found"));
+        box.setText(SRTr("The saved snapshot is genuine but older than the latest snapshot known to this wallet."));
+        box.setInformativeText(SRTr("Using it is quicker to start; the node then downloads the missing blocks, "
+                                    "which takes longer the older the snapshot is."));
+        QPushButton* useButton = box.addButton(SRTr("Use existing snapshot"), QMessageBox::AcceptRole);
+        QPushButton* downloadButton = box.addButton(SRTr("Delete it and download the latest"), QMessageBox::DestructiveRole);
+        box.setDefaultButton(useButton);
+        box.setEscapeButton(useButton);
+        box.exec();
+        m_userDecision.storeRelease(box.clickedButton() == downloadButton ? 0 : 1);
         m_decisionSemaphore.release();
     } else if (recoveryEvent->kind == SnapshotRecoveryEvent::Finished) {
         m_success = recoveryEvent->success;

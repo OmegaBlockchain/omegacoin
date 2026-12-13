@@ -494,6 +494,27 @@ static bool DeleteBlockchainDirs(const fs::path& canonicalDataDir, QString& erro
 
 static bool FindUnzip(QString& unzipBin, QString& error)
 {
+#if defined(WIN32)
+    // Windows ships no unzip. Windows 10 1803+ ships bsdtar (libarchive) as
+    // System32\tar.exe, which extracts ZIP archives. Use its absolute path:
+    // never a tar.exe from PATH or the working directory (an MSYS/Git GNU tar
+    // cannot read ZIP and treats "C:" as a remote host).
+    wchar_t systemDir[MAX_PATH];
+    const UINT len = GetSystemDirectoryW(systemDir, MAX_PATH);
+    if (len == 0 || len >= MAX_PATH) {
+        error = SRTr("Cannot locate the Windows system directory.");
+        return false;
+    }
+    const QString tarPath = QDir(QString::fromWCharArray(systemDir, static_cast<int>(len)))
+                                .filePath(QStringLiteral("tar.exe"));
+    if (!QFileInfo(tarPath).isFile()) {
+        error = SRTr("Cannot find tar.exe in the Windows system directory. "
+                     "Windows 10 version 1803 or later is required for snapshot recovery.");
+        return false;
+    }
+    unzipBin = tarPath;
+    return true;
+#else
     QStringList candidates;
     candidates << "/usr/bin/unzip" << "/usr/local/bin/unzip";
     for (int i = 0; i < candidates.size(); ++i) {
@@ -511,6 +532,7 @@ static bool FindUnzip(QString& unzipBin, QString& error)
         return false;
     }
     return true;
+#endif
 }
 
 class SnapshotRecoveryThread : public QThread
@@ -877,8 +899,17 @@ private:
         if (!FindUnzip(unzipBin, error))
             return false;
 
+        QStringList args;
+#if defined(WIN32)
+        // bsdtar: -C needs an existing directory (QTemporaryDir created it);
+        // it refuses ".." and absolute member paths unless -P is given.
+        args << "-x" << "-f" << QDir::toNativeSeparators(zipPath)
+             << "-C" << QDir::toNativeSeparators(stagingPath);
+#else
+        args << "-q" << zipPath << "-d" << stagingPath;
+#endif
         QProcess proc;
-        proc.start(unzipBin, QStringList() << "-q" << zipPath << "-d" << stagingPath);
+        proc.start(unzipBin, args);
         if (!proc.waitForStarted(30000)) {
             error = SRTr("Cannot start unzip.");
             return false;

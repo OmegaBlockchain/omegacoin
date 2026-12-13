@@ -1,8 +1,5 @@
 # Omega Core 0.21.0
 
-**Status: draft** — release planned for early December 2026. Update this file
-before tagging.
-
 Omega Core 0.21.0 is a security, secure-messaging and **mandatory fork**
 release.
 
@@ -294,5 +291,5 @@ changed.
   system clock is synchronised.
 - Masternodes: please upgrade promptly — they carry most SMSG relay. Block
   relay and LLMQ participation are unaffected by the version bump.
-- Downloads are published under the GitHub tag `v0.21.0` (the in-app update
-  check parses the tag numerically).
+- Downloads are published under the GitHub tag `v0.21` (the in-app update
+  check reads `v0.21` as 0.21.0).

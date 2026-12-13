@@ -5,8 +5,15 @@
 
 #include <rpc/server.h>
 
+#include <crypto/common.h>
+#include <crypto/sha256.h>
+
 #include <algorithm>
+#include <cerrno>
+#include <cstdio>
+#include <cstring>
 #include <ctime>
+#include <memory>
 #include <fstream>
 #include <string>
 
@@ -1246,6 +1253,223 @@ static UniValue smsgbuckets(const JSONRPCRequest &request)
 
     return result;
 };
+
+//! A token is unexpired while timestamp + ttl days is not in the past
+//! (the test SecMsgBucket::hashBucket and CountActive use).
+static bool BucketTokenActive(const smsg::SecMsgToken &token, int64_t now)
+{
+    return token.timestamp + token.ttl * smsg::SMSGGetSecondsInDay() >= now;
+}
+
+//! SHA256 over (timestamp, sample) of a bucket's unexpired tokens, in set
+//! order. Changes whenever a message is added to or expires from the bucket.
+static std::string BucketFingerprint(const smsg::SecMsgBucket &bucket, int64_t now)
+{
+    CSHA256 hasher;
+    for (const auto &token : bucket.setTokens) {
+        if (!BucketTokenActive(token, now)) {
+            continue;
+        }
+        uint8_t ts[8];
+        WriteLE64(ts, (uint64_t)token.timestamp);
+        hasher.Write(ts, sizeof(ts));
+        hasher.Write(token.sample, sizeof(token.sample));
+    }
+    uint256 digest;
+    hasher.Finalize(digest.begin());
+    return HexStr(Span<const uint8_t>(digest.begin(), digest.end()));
+}
+
+static UniValue smsgbucketindex(const JSONRPCRequest &request)
+{
+    if (request.fHelp || request.params.size() != 0)
+        throw std::runtime_error(
+            "smsgbucketindex\n"
+            "List the message store's buckets that hold unexpired messages. Read only.\n"
+            "A relay (such as a messaging gateway) re-reads a bucket with smsgbucketmessages\n"
+            "when its fingerprint changes; messages can arrive in any timestamp order.\n"
+            "\nResult:\n"
+            "[\n"
+            "  {\n"
+            "    \"bucket\": n,          (numeric) Bucket start time (seconds)\n"
+            "    \"count\": n,           (numeric) Unexpired messages in the bucket\n"
+            "    \"fingerprint\": \"hex\"  (string) Changes when the bucket's unexpired messages change\n"
+            "  }, ...\n"
+            "]\n"
+            "\nExamples:\n"
+            + HelpExampleCli("smsgbucketindex", "")
+            + HelpExampleRpc("smsgbucketindex", ""));
+
+    EnsureSMSGIsEnabled();
+
+    const int64_t now = GetAdjustedTime();
+    UniValue result(UniValue::VARR);
+    {
+        LOCK(smsgModule.cs_smsg);
+        for (const auto &entry : smsgModule.buckets) {
+            size_t nActive = 0;
+            for (const auto &token : entry.second.setTokens) {
+                if (BucketTokenActive(token, now)) {
+                    nActive++;
+                }
+            }
+            if (nActive == 0) {
+                continue;
+            }
+            UniValue obj(UniValue::VOBJ);
+            obj.pushKV("bucket", entry.first);
+            obj.pushKV("count", (int64_t)nActive);
+            obj.pushKV("fingerprint", BucketFingerprint(entry.second, now));
+            result.push_back(obj);
+        }
+    } // cs_smsg
+    return result;
+}
+
+//! Most messages one smsgbucketmessages call returns, and the raw bytes after
+//! which it stops early (the hex output is twice that, plus one message).
+static const int SMSG_BUCKET_READ_MAX_COUNT = 100;
+static const size_t SMSG_BUCKET_READ_MAX_BYTES = 2 * 1000 * 1000;
+
+static UniValue smsgbucketmessages(const JSONRPCRequest &request)
+{
+    if (request.fHelp || request.params.size() < 1 || request.params.size() > 3)
+        throw std::runtime_error(
+            "smsgbucketmessages bucket ( skip count )\n"
+            "Return the stored (still encrypted) messages of one bucket, in the bucket's order. Read only.\n"
+            "\nArguments:\n"
+            "1. bucket   (numeric, required) Bucket start time, from smsgbucketindex.\n"
+            "2. skip     (numeric, optional, default=0) Unexpired messages to skip.\n"
+            "3. count    (numeric, optional, default=" + std::to_string(SMSG_BUCKET_READ_MAX_COUNT) + ") Most messages to return, 1-" + std::to_string(SMSG_BUCKET_READ_MAX_COUNT) + ".\n"
+            "            Fewer are returned once about " + std::to_string(SMSG_BUCKET_READ_MAX_BYTES) + " bytes of messages are collected.\n"
+            "\nResult:\n"
+            "{\n"
+            "  \"bucket\": n,            (numeric) The bucket\n"
+            "  \"fingerprint\": \"hex\",   (string) As smsgbucketindex; compare across pages\n"
+            "  \"total\": n,             (numeric) Unexpired messages in the bucket (0 if it is unknown)\n"
+            "  \"next\": n,              (numeric) skip for the next page; absent on the last page\n"
+            "  \"messages\": [\n"
+            "    {\n"
+            "      \"msgid\": \"hex\",     (string) 28-byte message id, as used by smsg\n"
+            "      \"timestamp\": n,     (numeric) Message time\n"
+            "      \"hex\": \"hex\"        (string) The SecureMessage: header and payload, as smsgimport takes it\n"
+            "    }, ...\n"
+            "  ]\n"
+            "}\n"
+            "\nExamples:\n"
+            + HelpExampleCli("smsgbucketmessages", "1700000400")
+            + HelpExampleCli("smsgbucketmessages", "1700000400 100 50")
+            + HelpExampleRpc("smsgbucketmessages", "1700000400, 0, 100"));
+
+    EnsureSMSGIsEnabled();
+
+    RPCTypeCheck(request.params, {UniValue::VNUM, UniValue::VNUM, UniValue::VNUM}, true);
+
+    const int64_t nBucket = request.params[0].get_int64();
+    int64_t nSkip = 0;
+    if (request.params.size() > 1 && !request.params[1].isNull()) {
+        nSkip = request.params[1].get_int64();
+    }
+    int nCount = SMSG_BUCKET_READ_MAX_COUNT;
+    if (request.params.size() > 2 && !request.params[2].isNull()) {
+        nCount = request.params[2].get_int();
+    }
+    if (nSkip < 0) {
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "skip must not be negative.");
+    }
+    if (nCount < 1 || nCount > SMSG_BUCKET_READ_MAX_COUNT) {
+        throw JSONRPCError(RPC_INVALID_PARAMETER, strprintf("count must be between 1 and %d.", SMSG_BUCKET_READ_MAX_COUNT));
+    }
+
+    const int64_t now = GetAdjustedTime();
+    UniValue result(UniValue::VOBJ);
+    UniValue messages(UniValue::VARR);
+    result.pushKV("bucket", nBucket);
+    {
+        LOCK(smsgModule.cs_smsg);
+        auto itBucket = smsgModule.buckets.find(nBucket);
+        if (itBucket == smsgModule.buckets.end()) {
+            // Unknown, or expired and removed: an empty answer, not an error.
+            result.pushKV("fingerprint", BucketFingerprint(smsg::SecMsgBucket(), now));
+            result.pushKV("total", 0);
+            result.pushKV("messages", messages);
+            return result;
+        }
+        const smsg::SecMsgBucket &bucket = itBucket->second;
+
+        int64_t nTotal = 0;
+        for (const auto &token : bucket.setTokens) {
+            if (BucketTokenActive(token, now)) {
+                nTotal++;
+            }
+        }
+
+        // Closed on every exit, including a throw while building the result.
+        std::unique_ptr<FILE, int (*)(FILE*)> file(nullptr, fclose);
+        if (nSkip < nTotal) {
+            fs::path fullpath = GetDataDir() / "smsgstore" / (std::to_string(nBucket) + "_01.dat");
+            errno = 0;
+            file.reset(fopen(fullpath.string().c_str(), "rb"));
+            if (!file) {
+                throw JSONRPCError(RPC_INTERNAL_ERROR, strprintf("Cannot open bucket file: %s.", strerror(errno)));
+            }
+        }
+
+        int64_t nPos = 0;     // index among unexpired tokens
+        int64_t nNext = -1;   // first index not returned
+        size_t nBytes = 0;
+        for (const auto &token : bucket.setTokens) {
+            if (!BucketTokenActive(token, now)) {
+                continue;
+            }
+            if (nPos < nSkip) {
+                nPos++;
+                continue;
+            }
+            if ((int)messages.size() >= nCount || (nBytes >= SMSG_BUCKET_READ_MAX_BYTES && !messages.empty())) {
+                nNext = nPos;
+                break;
+            }
+            nPos++;
+
+            std::vector<uint8_t> vchData;
+            if (smsgModule.RetrieveFile(file.get(), token, vchData) != smsg::SMSG_NO_ERROR
+                || vchData.size() < smsg::SMSG_HDR_LEN) {
+                LogPrintf("%s: could not read a message of bucket %d, skipped.\n", __func__, nBucket);
+                continue;
+            }
+            // A copy of the header only (pPayload stays null), as RetrieveFile reads it.
+            smsg::SecureMessage header;
+            memcpy(header.data(), vchData.data(), smsg::SMSG_HDR_LEN);
+            const uint32_t nTail = header.GetPaidTailSize();
+            uint160 hash;
+            if (header.nPayload < nTail
+                || smsgModule.HashMsg(header, &vchData[smsg::SMSG_HDR_LEN], header.nPayload - nTail, hash) != smsg::SMSG_NO_ERROR) {
+                LogPrintf("%s: malformed stored message in bucket %d, skipped.\n", __func__, nBucket);
+                continue;
+            }
+            std::vector<uint8_t> vchMsgId(28);
+            WriteBE64(vchMsgId.data(), (uint64_t)header.timestamp);
+            memcpy(vchMsgId.data() + 8, hash.begin(), 20);
+
+            UniValue obj(UniValue::VOBJ);
+            obj.pushKV("msgid", HexStr(vchMsgId));
+            obj.pushKV("timestamp", header.timestamp);
+            obj.pushKV("hex", HexStr(vchData));
+            messages.push_back(obj);
+            nBytes += vchData.size();
+        }
+        file.reset();
+
+        result.pushKV("fingerprint", BucketFingerprint(bucket, now));
+        result.pushKV("total", nTotal);
+        if (nNext >= 0) {
+            result.pushKV("next", nNext);
+        }
+    } // cs_smsg
+    result.pushKV("messages", messages);
+    return result;
+}
 
 static UniValue smsgclearbuckets(const JSONRPCRequest &request)
 {
@@ -3269,6 +3493,8 @@ static const CRPCCommand commands[] =
     { "smsg",               "smsginbox",              &smsginbox,              {"mode","filter"} },
     { "smsg",               "smsgoutbox",             &smsgoutbox,             {"mode","filter"} },
     { "smsg",               "smsgbuckets",            &smsgbuckets,            {"mode"} },
+    { "smsg",               "smsgbucketindex",        &smsgbucketindex,        {} },
+    { "smsg",               "smsgbucketmessages",     &smsgbucketmessages,     {"bucket","skip","count"} },
     { "smsg",               "smsgclearbuckets",       &smsgclearbuckets,       {"confirm"} },
     { "smsg",               "smsgview",               &smsgview,               {}},
     { "smsg",               "smsg",                   &smsgone,                {"msgid","options"} },

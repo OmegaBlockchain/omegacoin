@@ -238,3 +238,17 @@ fee values), and `test/lint/check-rpc-mappings.py` (does not parse
   `getnewaddress "roomowner:<name>"` and sends the public key from
   `getaddressinfo`, so the label exists before the owner coin arrives (no
   manual `setlabel`). Documented in step 7 and in spec AP-06.
+
+13. Decisions (Rob, review of step 6, 17 December 2026)
+-----------------------------------------------------
+
+* Crash consistency: the name index may reach disk ahead of the node's
+  block index and chainstate. At start-up it resumes only from a position
+  confirmed on the active chain; otherwise it rebuilds from its start
+  height (about 0.25 s on mainnet today). Tested with kill -9
+  (`feature_room_names_crash.py`).
+* The performance harness stays in `contrib/roomnames-perf/`; re-run it
+  before activation.
+* Next, after step 7, two separate tasks: (1) one prune lock shared by both
+  indexes, with `SmsgRoomIndex` skipping blocks below its floor; (2) the
+  existing test failures (§9).

@@ -170,7 +170,7 @@ in every state.
 | ID | Rule |
 |----|------|
 | RN-20 | **Owner key**: the key in the current ownership record. It proves control (spends the owner coin in updates), signs moderation commands and rekey messages, and is **never shared**. |
-| RN-21 | **Owner coin**: every R, U and A transaction built by our tools leaves one small output (default 0.001 OMEGA) at P2PKH(owner). The next update spends it. Tools must keep owner coins out of normal coin selection. |
+| RN-21 | **Owner coin**: every R, U and A transaction built by our tools leaves one small output (default 0.001 OMEGA) at P2PKH(owner). The next update spends it. Tools must keep owner coins out of normal coin selection. omegad does this for every output to an address labelled `roomowner:<name>`: automatic coin selection and CoinJoin skip it, `listunspent` still shows it, and a coin selected explicitly can be spent; SMSG never scans with such a key. |
 | RN-22 | **Member key** (private mode only): a random secp256k1 key made by the owner's app for each epoch. It is never on-chain. Members import it to read private-mode messages, which are sent to its address. |
 | RN-23 | Today's private-room invite hands out the room private key (TASK_mobileapp.md §4.3, §4.6), so every member holds the owner key. That must stop before names are sold: invites carry the member key only. |
 
@@ -334,7 +334,7 @@ The LDNOOBW part is CC BY 4.0: keep the attribution in a NOTICE file.
 | AP-03 | Private mode per §8: member keys, one-tap remove (rekey), key requests answered automatically. |
 | AP-04 | Invites carry the member key only, never the owner key (RN-23). |
 | AP-05 | Moderation commands are signed by the owner key and verified against the index owner. |
-| AP-06 | Buying a name: the buyer's app makes the new owner key and sends only the public key; it verifies the transfer on-chain before releasing escrow. |
+| AP-06 | Buying a name: the buyer's app makes the new owner key and sends only the public key; it verifies the transfer on-chain before releasing escrow. With omegad, the receiving wallet creates the key as `getnewaddress "roomowner:<name>"` and sends the `pubkey` from `getaddressinfo`, so the label exists before the owner coin arrives and the coin stays out of coin selection (RN-21); no `setlabel` afterwards. |
 
 
 14. Open decisions

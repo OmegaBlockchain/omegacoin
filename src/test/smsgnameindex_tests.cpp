@@ -19,6 +19,7 @@
 #include <script/standard.h>
 #include <shutdown.h>
 #include <streams.h>
+#include <test/util/logging.h>
 #include <test/util/setup_common.h>
 #include <txmempool.h>
 #include <util/time.h>
@@ -467,7 +468,7 @@ BOOST_AUTO_TEST_CASE(restart_replays_uncommitted_blocks_once)
     BOOST_CHECK(FreshSnapshot() == resumed);
 }
 
-BOOST_AUTO_TEST_CASE(restart_on_stale_branch_rewinds_with_undo)
+BOOST_AUTO_TEST_CASE(restart_on_stale_branch_rebuilds)
 {
     Mine({RoomTx("London", alice, FEE)});
 
@@ -489,6 +490,8 @@ BOOST_AUTO_TEST_CASE(restart_on_stale_branch_rewinds_with_undo)
 
     std::vector<uint8_t> resumed;
     {
+        // Its applied tip is not on the active chain: it rebuilds from the start height.
+        ASSERT_DEBUG_LOG("is not on the active chain; rebuilding from height 1");
         SmsgNameIndex index(1 << 20, false, false);
         index.Start();
         Sync(index);

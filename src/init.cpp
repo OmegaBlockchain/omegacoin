@@ -282,6 +282,7 @@ static void StartSmsgNameIndex(bool f_reindex, bilingual_str& warning)
     for (const bool wipe : {f_reindex, true}) {
         try {
             auto index = std::make_unique<SmsgNameIndex>(cache_size, false, wipe);
+            index->SetFlushThresholdForTesting(std::max<int64_t>(1, gArgs.GetArg("-smsgnameindexflush", SmsgNameIndex::DEFAULT_FLUSH_THRESHOLD)));
             index->Start();
             g_smsgnameindex = std::move(index);
             if (wipe && !f_reindex) {
@@ -959,6 +960,7 @@ void SetupServerArgs(NodeContext& node)
     hidden_args.emplace_back("-zmqpubrawsmsghwm=<n>");
 #endif
 
+    argsman.AddArg("-smsgnameindexflush=<n>", strprintf("Flush the room name index after a block once this many changes are pending (default: %u)", SmsgNameIndex::DEFAULT_FLUSH_THRESHOLD), ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::DEBUG_TEST);
     argsman.AddArg("-checkblockindex", strprintf("Do a consistency check for the block tree, and  occasionally. (default: %u, regtest: %u)", defaultChainParams->DefaultConsistencyChecks(), regtestChainParams->DefaultConsistencyChecks()), ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::DEBUG_TEST);
     argsman.AddArg("-checkblocks=<n>", strprintf("How many blocks to check at startup (default: %u, 0 = all)", DEFAULT_CHECKBLOCKS), ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::DEBUG_TEST);
     argsman.AddArg("-checklevel=<n>", strprintf("How thorough the block verification of -checkblocks is: "

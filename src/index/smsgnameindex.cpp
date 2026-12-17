@@ -277,16 +277,17 @@ bool SmsgNameIndex::PrepareState(std::string& error)
     const CBlockIndex* anchor = nullptr;
     std::pair<uint256, int32_t> applied;
     if (m_db->Read(DB_APPLIED, applied)) {
+        // The index can be on disk ahead of the node's block index and
+        // chainstate (its own flushes; a crash before the node's flush). Resume
+        // only from a position confirmed on the active chain; anything else is
+        // rebuilt from the start height, so no block is ever applied twice.
         const CBlockIndex* pindex = LookupBlockIndex(applied.first);
-        if (!pindex) {
-            LogPrintf("%s: applied block %s unknown; rebuilding\n", GetName(), applied.first.ToString());
+        if (!pindex || pindex->nHeight != applied.second || !::ChainActive().Contains(pindex)) {
+            LogPrintf("%s: applied block %s (height %d) is not on the active chain; rebuilding from height %d\n",
+                      GetName(), applied.first.ToString(), applied.second, start);
             WipeAll();
         } else {
             m_applied = pindex;
-            if (!::ChainActive().Contains(pindex)) {
-                const CBlockIndex* fork = ::ChainActive().FindFork(pindex);
-                if (!RewindLocked(pindex, fork, error)) return false;
-            }
             anchor = m_applied;
         }
     }

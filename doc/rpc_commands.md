@@ -413,9 +413,25 @@ All subcommands of `quorum`:
 | Command | Arguments | Description |
 |---------|-----------|-------------|
 | `smsgcreateroom` | `name ( flags retention_days )` | Create a new on-chain messaging room. `flags`: 1=public, 2=moderated. |
-| `smsglistrooms` | `( flags_filter )` | List known messaging rooms, optionally filtered by flags bitmask. |
-| `smsggetroominfo` | `room_txid` | Return full metadata for a room identified by its funding txid. |
+| `smsglistrooms` | `( flags_filter include_updates )` | List known messaging rooms, optionally filtered by flags bitmask. With the name index, each room also has `name` (or `name_hex` if not valid UTF-8), `kind` (`room`, `update` or `admin`) and `owns_name`. Name owner updates are not rooms and are hidden unless `include_updates` is true. |
+| `smsggetroominfo` | `room_txid` | Return full metadata for a room identified by its funding txid, with the same name fields as `smsglistrooms`. |
 | `smsgjoinroom` | `room_txid ( privkey_wif )` | Join an existing room, optionally supplying an invite private key. |
+
+## SMSG — Room Names
+
+Names, leases and ownership follow `doc/ROOM_NAMES_SPEC.md`. The state comes
+from the room name index (`indexes/smsgnameindex`); clients never compute it
+themselves. Names are case-insensitive, and `-` and `_` count as spaces. Room
+names can hold any bytes: escape them before display. No RPC returns a private
+key.
+
+| Command | Arguments | Description |
+|---------|-----------|-------------|
+| `smsgnameinfo` | `name` | State of a name (`free`, `owned`, `grace`) at the index height, with owner key and address, room, flags, retention, registration height, expiry, renewal window start, grace end and blocks remaining. |
+| `smsglistnames` | `( {"owner_pubkey", "state", "expiring_within", "start", "count"} )` | Names in normalised order, filtered and paged (`count` 1-1000, default 100). Every page carries the `height` its states refer to. |
+| `smsgregistername` | `name ( flags retention_days owner_pubkey subscribe owner_coin )` | Register a free name: pays the name fee to the budget and leaves an owner coin (default 0.001). Without `owner_pubkey`, the owner key is a new wallet key labelled `roomowner:<name>`; back up the wallet afterwards. `subscribe` defaults to false. Refused before activation, for taken names, and for names with a transaction in the mempool. |
+| `smsgupdatename` | `name {"renew", "flags", "retention_days", "new_owner_pubkey"}` | Update a name whose owner key is in the wallet: renew (inside the renewal window or grace only), change flags or retention, or transfer. Spends the owner coin and leaves a new one. A receiver creates its key with `getnewaddress "roomowner:<name>"` and sends the `pubkey` from `getaddressinfo`. |
+| `smsgadminname` | `name owner_pubkey ( flags retention_days )` | Build an unsigned admin override from an admin-script output the wallet watches (`importaddress "<redeem script>" "" true true`). Returns a PSBT (sign with `walletprocesspsbt` on two signers, then `combinepsbt`, `finalizepsbt`, `sendrawtransaction`) and the raw `hex` with `prevtxs` for `signrawtransactionwithkey`. |
 
 ## SMSG — Message Anchoring
 

@@ -544,4 +544,96 @@ BOOST_AUTO_TEST_CASE(failure_disables_index_not_node)
     BOOST_CHECK(FreshSnapshot() == rebuilt);
 }
 
+BOOST_AUTO_TEST_CASE(unreadable_block_during_sync_disables_index_only)
+{
+    Mine({RoomTx("London", alice, FEE)});
+    Mine({RoomTx("Paris", bob, FEE)});
+    Mine();
+
+    // Make the Paris block unreadable, as if pruned while the index syncs:
+    // point it at another block's data, so the hash check fails.
+    CBlockIndex* victim;
+    int saved_file;
+    unsigned int saved_pos;
+    {
+        LOCK(cs_main);
+        victim = ::ChainActive()[::ChainActive().Height() - 1];
+        const CBlockIndex* other = ::ChainActive().Tip();
+        saved_file = victim->nFile;
+        saved_pos = victim->nDataPos;
+        victim->nFile = other->nFile;
+        victim->nDataPos = other->nDataPos;
+    }
+
+    {
+        SmsgNameIndex index(1 << 20, false, true);
+        index.Start();
+        const int64_t start = GetTimeMillis();
+        while (!index.IsFailed()) {
+            BOOST_REQUIRE(start + 10000 > GetTimeMillis());
+            UninterruptibleSleep(std::chrono::milliseconds{50});
+        }
+        std::string reason;
+        BOOST_CHECK(index.IsFailed(&reason));
+        BOOST_CHECK(reason.find("cannot be read") != std::string::npos);
+        BOOST_CHECK(!index.BlockUntilSyncedToCurrentChain());
+        index.Stop();
+        SyncWithValidationInterfaceQueue();
+    }
+    // The node is still up.
+    BOOST_CHECK(!ShutdownRequested());
+    {
+        LOCK(cs_main);
+        victim->nFile = saved_file;
+        victim->nDataPos = saved_pos;
+    }
+    const int height = ::ChainActive().Height();
+    Mine();
+    BOOST_CHECK_EQUAL(::ChainActive().Height(), height + 1);
+
+    // Next start: rebuilt from scratch.
+    std::vector<uint8_t> rebuilt;
+    {
+        SmsgNameIndex index(1 << 20, false, false);
+        index.Start();
+        Sync(index);
+        BOOST_CHECK(!index.IsFailed());
+        BOOST_CHECK(Name(index, "paris").owner_pubkey == Pub(bob));
+        rebuilt = Snapshot(index);
+        index.Stop();
+        SyncWithValidationInterfaceQueue();
+    }
+    BOOST_CHECK(FreshSnapshot() == rebuilt);
+}
+
+BOOST_AUTO_TEST_CASE(pruned_block_at_start_disables_index_only)
+{
+    Mine({RoomTx("London", alice, FEE)});
+    Mine();
+
+    CBlockIndex* victim = WITH_LOCK(cs_main, return ::ChainActive()[::ChainActive().Height() - 1]);
+    {
+        LOCK(cs_main);
+        fPruneMode = true;
+        victim->nStatus &= ~BLOCK_HAVE_UNDO;
+    }
+    {
+        SmsgNameIndex index(1 << 20, false, true);
+        index.Start();
+        std::string reason;
+        BOOST_CHECK(index.IsFailed(&reason));
+        BOOST_CHECK(reason.find("pruned") != std::string::npos);
+        int h = -1;
+        BOOST_CHECK(!index.FindName("london", h));
+        index.Stop();
+        SyncWithValidationInterfaceQueue();
+    }
+    {
+        LOCK(cs_main);
+        fPruneMode = false;
+        victim->nStatus |= BLOCK_HAVE_UNDO;
+    }
+    BOOST_CHECK(!ShutdownRequested());
+}
+
 BOOST_AUTO_TEST_SUITE_END()

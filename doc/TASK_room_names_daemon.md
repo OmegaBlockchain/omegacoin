@@ -201,3 +201,19 @@ Also: the `depends` libevent no longer links against the current glibc
 * `smsgregistername`, and `smsgupdatename` with `renew`, refuse when
   tip + 1 < `nRoomNamesHeight`: a transaction mined before activation is a
   plain room and its fee is lost.
+
+11. Decisions (Rob, review of step 4, 17 December 2026)
+-----------------------------------------------------
+
+* Mainnet stays "not yet active" (`INT_MAX`). 3 600 000 goes in, behind
+  TODO(Rob), in the same commit as the real scripts (OD-02). A unit test
+  fails if mainnet `nRoomNamesHeight` is set while a script is a
+  placeholder.
+* Testnet: activate with throwaway 2-of-3 test scripts to rehearse before
+  mainnet. Rob sends the scripts and the testnet tip.
+* `smsgadminname` also refuses when tip + 1 < `nRoomNamesHeight`.
+* Pruning, for now: if pruning removes block data the name index still
+  needs, disable only the index, log it and keep the node running, as with
+  every other error. After step 7, a separate commit adds one prune lock
+  shared by both indexes, and makes `SmsgRoomIndex` skip blocks below its
+  floor.

@@ -20,6 +20,7 @@ void CCoinControl::SetNull(bool fResetCoinType)
     m_fee_mode = FeeEstimateMode::UNSET;
     fRequireAllInputs = true;
     m_discard_feerate.reset();
+    m_include_room_owner_coins = false;
     if (fResetCoinType) {
         nCoinType = CoinType::ALL_COINS;
     }

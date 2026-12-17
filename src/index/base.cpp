@@ -135,6 +135,7 @@ void BaseIndex::ThreadSync()
 
             CBlock block;
             if (!ReadBlockFromDisk(block, pindex, consensus_params)) {
+                if (HandleSyncReadFailure(pindex)) return;
                 FatalError("%s: Failed to read block %s from disk",
                            __func__, pindex->GetBlockHash().ToString());
                 return;

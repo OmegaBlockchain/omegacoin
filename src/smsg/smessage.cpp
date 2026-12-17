@@ -1027,6 +1027,11 @@ int CSMSG::AddWalletAddresses()
         if (!pwallet->IsMine(entry.first)) {
             continue;
         }
+        // Room name owner keys never receive messages (spec RN-20): no trial
+        // decryption with them.
+        if (entry.second.name.compare(0, ROOM_OWNER_LABEL_PREFIX.size(), ROOM_OWNER_LABEL_PREFIX) == 0) {
+            continue;
+        }
 
         // TODO: skip addresses for stealth transactions
         const PKHash *pkHash = std::get_if<PKHash>(&entry.first);
@@ -3358,6 +3363,11 @@ int CSMSG::WalletKeyChanged(CKeyID &keyId, const std::string &sLabel, ChangeType
         LogPrint(BCLog::SMSG, "%s smsgsaddnewkeys option is disabled.\n", __func__);
         return SMSG_GENERAL_ERROR;
     }
+#ifdef ENABLE_WALLET
+    if (mode == CT_NEW && sLabel.compare(0, ROOM_OWNER_LABEL_PREFIX.size(), ROOM_OWNER_LABEL_PREFIX) == 0) {
+        return SMSG_NO_ERROR; // room name owner keys stay out of SMSG
+    }
+#endif
 
     return ManageLocalKey(keyId, mode);
 };

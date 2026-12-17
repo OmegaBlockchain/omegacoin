@@ -76,6 +76,9 @@ int SmsgNameIndex::StartHeight()
 
 void SmsgNameIndex::Fail(const std::string& reason)
 {
+    // Stop the initial sync: a disabled index must not keep reading blocks,
+    // which may be pruned (BaseIndex would then shut the node down).
+    Interrupt();
     {
         LOCK(m_mutex);
         if (m_failed) return;
@@ -312,6 +315,13 @@ bool SmsgNameIndex::PrepareState(std::string& error)
     return true;
 }
 
+bool SmsgNameIndex::HandleSyncReadFailure(const CBlockIndex* pindex)
+{
+    Fail(strprintf("block %s at height %d cannot be read from disk (pruned?)",
+                   pindex->GetBlockHash().ToString(), pindex->nHeight));
+    return true;
+}
+
 bool SmsgNameIndex::Init()
 {
     std::string error;
@@ -514,6 +524,29 @@ void SmsgNameIndex::DumpState(roomnames::NameMap& names, std::map<uint256, RoomT
             txs.erase(txid);
         }
     }
+}
+
+bool SmsgNameIndex::ListNames(roomnames::NameMap& names, int& applied_height) const
+{
+    names.clear();
+    LOCK(m_mutex);
+    applied_height = m_applied ? m_applied->nHeight : -1;
+    if (m_failed) return false;
+    std::unique_ptr<CDBIterator> it(m_db->NewIterator());
+    std::pair<char, std::string> key;
+    for (it->Seek(std::make_pair(DB_NAME, std::string())); it->Valid(); it->Next()) {
+        if (!it->GetKey(key) || key.first != DB_NAME) break;
+        roomnames::NameRecord rec;
+        if (it->GetValue(rec)) names[key.second] = rec;
+    }
+    for (const auto& [name, rec] : m_dirty_names) {
+        if (rec) {
+            names[name] = *rec;
+        } else {
+            names.erase(name);
+        }
+    }
+    return true;
 }
 
 void SmsgNameIndex::InjectFailureForTesting()

@@ -89,6 +89,12 @@ protected:
     /// be an ancestor of the current best block.
     virtual bool Rewind(const CBlockIndex* current_tip, const CBlockIndex* new_tip);
 
+    /// Called by the initial sync when a block cannot be read from disk (for
+    /// example, pruned). Return true if the index has handled it: the sync
+    /// stops and the node keeps running. The default returns false, and the
+    /// node shuts down as before.
+    virtual bool HandleSyncReadFailure(const CBlockIndex* pindex) { return false; }
+
     virtual DB& GetDB() const = 0;
 
     /// Get the name of the index for display in logs.

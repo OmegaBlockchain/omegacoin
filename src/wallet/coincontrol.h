@@ -58,6 +58,10 @@ public:
     int m_min_depth{0};
     //! Controls which types of coins are allowed to be used (default: ALL_COINS)
     CoinType nCoinType;
+    //! List room name owner coins (outputs to addresses labelled
+    //! ROOM_OWNER_LABEL_PREFIX) too. Automatic coin selection never uses them;
+    //! a coin selected with Select() is always available.
+    bool m_include_room_owner_coins;
 
     CCoinControl()
     {

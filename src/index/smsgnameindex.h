@@ -102,6 +102,7 @@ protected:
     bool Init() override;
     bool WriteBlock(const CBlock& block, const CBlockIndex* pindex) override;
     bool Rewind(const CBlockIndex* current_tip, const CBlockIndex* new_tip) override;
+    bool HandleSyncReadFailure(const CBlockIndex* pindex) override;
     bool CommitInternal(CDBBatch& batch) override;
 
     BaseIndex::DB& GetDB() const override;
@@ -129,6 +130,12 @@ public:
 
     /** Every name and room transaction record, committed or not. */
     void DumpState(roomnames::NameMap& names, std::map<uint256, RoomTxInfo>& txs) const EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
+
+    /**
+     * Every name record, keyed by normalised name, as of applied_height (one
+     * consistent snapshot). Returns false if the index has failed.
+     */
+    bool ListNames(roomnames::NameMap& names, int& applied_height) const EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
 
     /** Tests only: the next block written throws, as a rules bug would. */
     void InjectFailureForTesting() EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);

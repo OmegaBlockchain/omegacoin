@@ -118,6 +118,7 @@ BASE_SCRIPTS = [
     'feature_killswitch_smsg_handshake.py',
     'feature_killswitch_smsg_reannounce.py',
     'rpc_smsg_bucketread.py',
+    'feature_room_names.py',
     'feature_dip3_v19.py',
     'feature_llmq_signing.py', # NOTE: needs dash_hash to pass
     'feature_llmq_signing.py --spork21', # NOTE: needs dash_hash to pass

@@ -43,8 +43,16 @@
 #include <key_io.h>
 #include <validation.h>
 
+#include <policy/policy.h>
+#include <policy/settings.h>
+#include <smsg/roomnames.h>
+#include <txmempool.h>
+
 #ifdef ENABLE_WALLET
+#include <psbt.h>
 #include <wallet/coincontrol.h>
+#include <wallet/fees.h>
+#include <wallet/psbtwallet.h>
 #include <wallet/wallet.h>
 extern UniValue sendrawtransaction(const JSONRPCRequest& request);
 #endif
@@ -3218,6 +3226,773 @@ static UniValue smsggetroominfo(const JSONRPCRequest &request)
     return result;
 }
 
+// ---------------------------------------------------------------------------
+// Room names (doc/ROOM_NAMES_SPEC.md, doc/TASK_room_names_daemon.md RD-06)
+// ---------------------------------------------------------------------------
+
+static const CAmount ROOM_OWNER_COIN_DEFAULT = COIN / 1000;
+
+static const char* RoomNameStateName(roomnames::State state)
+{
+    switch (state) {
+    case roomnames::State::OWNED: return "owned";
+    case roomnames::State::GRACE: return "grace";
+    case roomnames::State::FREE: break;
+    }
+    return "free";
+}
+
+static std::string NormaliseNameOrThrow(const UniValue& value)
+{
+    const std::optional<std::string> normalised = roomnames::Normalise(value.get_str());
+    if (!normalised) {
+        throw JSONRPCError(RPC_INVALID_PARAMETER,
+            "Name is not eligible: 1-64 characters a-z and 0-9, words separated by one space, '-' or '_' (case is ignored).");
+    }
+    return *normalised;
+}
+
+/** Throw unless the name index is synced and usable. */
+static void EnsureNameIndexReady()
+{
+    if (!g_smsgnameindex) throw JSONRPCError(RPC_MISC_ERROR, "Room name index not available.");
+    if (!g_smsgnameindex->BlockUntilSyncedToCurrentChain()) {
+        throw JSONRPCError(RPC_MISC_ERROR, "Room name index is still syncing.");
+    }
+    std::string reason;
+    if (g_smsgnameindex->IsFailed(&reason)) {
+        throw JSONRPCError(RPC_MISC_ERROR, "Room name index is disabled until the next restart: " + reason);
+    }
+}
+
+/** The current record of a name (nullopt if never registered) and the index height. Throws if the index fails meanwhile. */
+static std::optional<roomnames::NameRecord> FindNameOrThrow(const std::string& normalised, int& height)
+{
+    std::optional<roomnames::NameRecord> rec = g_smsgnameindex->FindName(normalised, height);
+    if (g_smsgnameindex->IsFailed()) {
+        throw JSONRPCError(RPC_MISC_ERROR, "Room name index is disabled until the next restart.");
+    }
+    return rec;
+}
+
+static CPubKey ParseOwnerPubKey(const UniValue& value, const std::string& name)
+{
+    const std::vector<unsigned char> data = ParseHexV(value, name);
+    CPubKey pubkey(data);
+    if (data.size() != CPubKey::COMPRESSED_SIZE || !pubkey.IsCompressed() || !pubkey.IsFullyValid()) {
+        throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, name + " must be a valid 33-byte compressed public key.");
+    }
+    return pubkey;
+}
+
+static uint32_t ParseRoomFlags(const UniValue& value)
+{
+    const int flags = value.get_int();
+    if (flags < 0 || (uint32_t(flags) & ~uint32_t(SMSG_ROOM_OPEN | SMSG_ROOM_MODERATED))) {
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid flags. Use 0=private, 1=open, 2=moderated, 3=both.");
+    }
+    return uint32_t(flags);
+}
+
+static uint32_t ParseRetentionDays(const UniValue& value)
+{
+    const int days = value.get_int();
+    if (days < 1 || days > 31) throw JSONRPCError(RPC_INVALID_PARAMETER, "retention_days must be 1-31.");
+    return uint32_t(days);
+}
+
+static std::string RoomTopic(const uint256& txid)
+{
+    return "omega.room." + txid.ToString().substr(0, 12);
+}
+
+static UniValue NameRecordToJSON(const std::string& normalised, const roomnames::NameRecord* rec, int height,
+                                 const roomnames::Params& params)
+{
+    const roomnames::State state = roomnames::GetState(rec, height, params);
+    UniValue obj(UniValue::VOBJ);
+    obj.pushKV("normalised", normalised);
+    obj.pushKV("state", RoomNameStateName(state));
+    obj.pushKV("height", height);
+    if (!rec) return obj;
+
+    const CPubKey owner(rec->owner_pubkey);
+    const int64_t expiry = rec->expiry;
+    const int64_t grace_end = expiry + params.nGrace;
+    int64_t remaining = 0;
+    if (state == roomnames::State::OWNED) remaining = expiry - height;
+    if (state == roomnames::State::GRACE) remaining = grace_end - height;
+
+    obj.pushKV("display", rec->display);
+    obj.pushKV("room_txid", rec->room_txid.GetHex());
+    obj.pushKV("topic", RoomTopic(rec->room_txid));
+    obj.pushKV("owner_pubkey", HexStr(rec->owner_pubkey));
+    obj.pushKV("owner_address", EncodeDestination(PKHash(owner)));
+    obj.pushKV("flags", int64_t{rec->flags});
+    obj.pushKV("retention_days", int64_t{rec->retention_days});
+    obj.pushKV("reg_height", rec->reg_height);
+    obj.pushKV("expiry", expiry);
+    obj.pushKV("renew_window_start", expiry - params.nRenewWindow);
+    obj.pushKV("grace_end", grace_end);
+    obj.pushKV("blocks_remaining", remaining);
+    return obj;
+}
+
+static UniValue smsgnameinfo(const JSONRPCRequest& request)
+{
+    if (request.fHelp || request.params.size() != 1)
+        throw std::runtime_error(
+            "smsgnameinfo \"name\"\n"
+            "\nReturn the state of a room name at the name index height.\n"
+            "\nArguments:\n"
+            "1. \"name\"  (string, required) The name, in any case; '-' and '_' count as spaces.\n"
+            "\nResult:\n"
+            "{\n"
+            "  \"normalised\": \"...\",        (string) normalised name\n"
+            "  \"state\": \"...\",             (string) free, owned or grace\n"
+            "  \"height\": n,                (numeric) height the state refers to\n"
+            "  -- the fields below only if the name was ever registered --\n"
+            "  \"display\": \"...\",           (string) name as written by the owning room\n"
+            "  \"room_txid\": \"...\",         (string) the room that owns the name\n"
+            "  \"topic\": \"...\",             (string) that room's topic\n"
+            "  \"owner_pubkey\": \"...\",      (string) owner public key\n"
+            "  \"owner_address\": \"...\",     (string) P2PKH address of the owner key (owner coins)\n"
+            "  \"flags\": n, \"retention_days\": n,\n"
+            "  \"reg_height\": n,            (numeric) registration or admin override height\n"
+            "  \"expiry\": n,                (numeric) end of the lease (E)\n"
+            "  \"renew_window_start\": n,    (numeric) first height a renewal counts (E - window)\n"
+            "  \"grace_end\": n,             (numeric) first height the name is free again (E + grace)\n"
+            "  \"blocks_remaining\": n       (numeric) blocks to E (owned) or to grace_end (grace); 0 if free\n"
+            "}\n"
+            "\nExamples:\n"
+            + HelpExampleCli("smsgnameinfo", "\"London\"")
+            + HelpExampleRpc("smsgnameinfo", "\"London\""));
+
+    const std::string normalised = NormaliseNameOrThrow(request.params[0]);
+    EnsureNameIndexReady();
+    int height = -1;
+    const std::optional<roomnames::NameRecord> rec = FindNameOrThrow(normalised, height);
+    return NameRecordToJSON(normalised, rec ? &*rec : nullptr, height, Params().RoomNames());
+}
+
+static UniValue smsglistnames(const JSONRPCRequest& request)
+{
+    if (request.fHelp || request.params.size() > 1)
+        throw std::runtime_error(
+            "smsglistnames ( {\"owner_pubkey\":\"hex\", \"state\":\"...\", \"expiring_within\":n, \"start\":n, \"count\":n} )\n"
+            "\nList room names in normalised order, one page at a time.\n"
+            "\nArguments:\n"
+            "1. options                (object, optional)\n"
+            "   \"owner_pubkey\"         (string) only names owned by this key\n"
+            "   \"state\"                (string) only names in this state: free, owned or grace\n"
+            "   \"expiring_within\"      (numeric) only owned or grace names with expiry - height <= n\n"
+            "   \"start\"                (numeric, default=0) skip this many matches\n"
+            "   \"count\"                (numeric, default=100, max 1000) return at most this many\n"
+            "\nResult:\n"
+            "{\n"
+            "  \"height\": n,     (numeric) height of every state in this page; page with the same height\n"
+            "  \"total\": n,      (numeric) matches before paging\n"
+            "  \"start\": n,\n"
+            "  \"names\": [ {...}, ... ]   (array) as smsgnameinfo\n"
+            "}\n"
+            "\nExamples:\n"
+            + HelpExampleCli("smsglistnames", "")
+            + HelpExampleCli("smsglistnames", "'{\"state\":\"grace\"}'")
+            + HelpExampleRpc("smsglistnames", "{\"expiring_within\":1440, \"start\":100, \"count\":100}"));
+
+    std::optional<std::vector<uint8_t>> owner_filter;
+    std::optional<roomnames::State> state_filter;
+    std::optional<int64_t> expiring_within;
+    int64_t start = 0;
+    int64_t count = 100;
+    if (!request.params[0].isNull()) {
+        const UniValue& options = request.params[0].get_obj();
+        RPCTypeCheckObj(options,
+            {
+                {"owner_pubkey", UniValueType(UniValue::VSTR)},
+                {"state", UniValueType(UniValue::VSTR)},
+                {"expiring_within", UniValueType(UniValue::VNUM)},
+                {"start", UniValueType(UniValue::VNUM)},
+                {"count", UniValueType(UniValue::VNUM)},
+            }, true, true);
+        if (!options["owner_pubkey"].isNull()) {
+            const CPubKey pubkey = ParseOwnerPubKey(options["owner_pubkey"], "owner_pubkey");
+            owner_filter = std::vector<uint8_t>(pubkey.begin(), pubkey.end());
+        }
+        if (!options["state"].isNull()) {
+            const std::string state = options["state"].get_str();
+            if (state == "free") state_filter = roomnames::State::FREE;
+            else if (state == "owned") state_filter = roomnames::State::OWNED;
+            else if (state == "grace") state_filter = roomnames::State::GRACE;
+            else throw JSONRPCError(RPC_INVALID_PARAMETER, "state must be free, owned or grace.");
+        }
+        if (!options["expiring_within"].isNull()) {
+            expiring_within = options["expiring_within"].get_int64();
+            if (*expiring_within < 0) throw JSONRPCError(RPC_INVALID_PARAMETER, "expiring_within must be >= 0.");
+        }
+        if (!options["start"].isNull()) start = options["start"].get_int64();
+        if (!options["count"].isNull()) count = options["count"].get_int64();
+        if (start < 0) throw JSONRPCError(RPC_INVALID_PARAMETER, "start must be >= 0.");
+        if (count < 1 || count > 1000) throw JSONRPCError(RPC_INVALID_PARAMETER, "count must be 1-1000.");
+    }
+
+    EnsureNameIndexReady();
+    roomnames::NameMap names;
+    int height = -1;
+    if (!g_smsgnameindex->ListNames(names, height)) {
+        throw JSONRPCError(RPC_MISC_ERROR, "Room name index is disabled until the next restart.");
+    }
+
+    const roomnames::Params& params = Params().RoomNames();
+    UniValue list(UniValue::VARR);
+    int64_t total = 0;
+    for (const auto& [normalised, rec] : names) {
+        const roomnames::State state = roomnames::GetState(&rec, height, params);
+        if (owner_filter && rec.owner_pubkey != *owner_filter) continue;
+        if (state_filter && state != *state_filter) continue;
+        if (expiring_within &&
+            (state == roomnames::State::FREE || int64_t{rec.expiry} - height > *expiring_within)) continue;
+        if (total >= start && total - start < count) {
+            list.push_back(NameRecordToJSON(normalised, &rec, height, params));
+        }
+        ++total;
+    }
+
+    UniValue result(UniValue::VOBJ);
+    result.pushKV("height", height);
+    result.pushKV("total", total);
+    result.pushKV("start", start);
+    result.pushKV("names", list);
+    return result;
+}
+
+#ifdef ENABLE_WALLET
+
+/** Refuse if any type 8 transaction in the mempool refers to the same name. */
+static void EnsureNameNotInMempool(const JSONRPCRequest& request, const std::string& normalised)
+{
+    const CTxMemPool& mempool = EnsureMemPool(request.context);
+    LOCK(mempool.cs);
+    for (const auto& entry : mempool.mapTx) {
+        const CTransaction& tx = entry.GetTx();
+        if (tx.nVersion != 3 || tx.nType != TRANSACTION_SMSG_ROOM) continue;
+        const std::optional<std::string> name = roomnames::NameOfTx(tx);
+        if (name && *name == normalised) {
+            throw JSONRPCError(RPC_INVALID_PARAMETER,
+                strprintf("Transaction %s for this name is already in the mempool; wait for it to confirm.", tx.GetHash().GetHex()));
+        }
+    }
+}
+
+/** Index height h, checked against the chain tip: the next block is h + 1. */
+static int NextNameHeightOrThrow(int index_height)
+{
+    const int tip = WITH_LOCK(cs_main, return ::ChainActive().Height());
+    if (index_height != tip) {
+        throw JSONRPCError(RPC_MISC_ERROR, "The chain tip moved while reading the name index; try again.");
+    }
+    return tip + 1;
+}
+
+static void EnsureNamesActiveAt(int next_height)
+{
+    const roomnames::Params& params = Params().RoomNames();
+    if (next_height < params.nRoomNamesHeight) {
+        throw JSONRPCError(RPC_MISC_ERROR, params.nRoomNamesHeight == roomnames::NOT_ACTIVE
+            ? std::string("Room names are not active on this network yet.")
+            : strprintf("Room names activate at height %d. A transaction mined before then is a plain room, and its fee is lost.",
+                        params.nRoomNamesHeight));
+    }
+}
+
+/** The outputs a wallet-built transaction spends, read from the wallet. */
+static std::vector<CTxOut> SpentFromWallet(const CWallet& wallet, const CMutableTransaction& mtx)
+    EXCLUSIVE_LOCKS_REQUIRED(wallet.cs_wallet)
+{
+    std::vector<CTxOut> spent;
+    spent.reserve(mtx.vin.size());
+    for (const CTxIn& in : mtx.vin) {
+        const CWalletTx* wtx = wallet.GetWalletTx(in.prevout.hash);
+        if (!wtx || in.prevout.n >= wtx->tx->vout.size()) {
+            throw JSONRPCError(RPC_INTERNAL_ERROR, "Input not found in the wallet.");
+        }
+        spent.push_back(wtx->tx->vout[in.prevout.n]);
+    }
+    return spent;
+}
+
+/** Fund outputs (and preset inputs) with the wallet, attach the payload, and sign. */
+static CMutableTransaction FundAndSignRoomTx(CWallet& wallet, const std::vector<CTxOut>& outputs,
+                                             const CSmsgRoomTx& payload, const CCoinControl& coin_control)
+    EXCLUSIVE_LOCKS_REQUIRED(wallet.cs_wallet)
+{
+    CMutableTransaction mtx;
+    mtx.nVersion = 3;
+    mtx.nType = TRANSACTION_SMSG_ROOM;
+    SetTxPayload(mtx, payload);
+
+    std::vector<CRecipient> recipients;
+    for (const CTxOut& out : outputs) recipients.push_back({out.scriptPubKey, out.nValue, false});
+    CTransactionRef funded;
+    CAmount fee = 0;
+    int change_pos = -1;
+    bilingual_str error;
+    if (!wallet.CreateTransaction(recipients, funded, fee, change_pos, error, coin_control, false, mtx.vExtraPayload.size())) {
+        throw JSONRPCError(RPC_WALLET_INSUFFICIENT_FUNDS, error.original);
+    }
+    mtx.vin = funded->vin;
+    mtx.vout = funded->vout;
+    if (!wallet.SignTransaction(mtx)) {
+        throw JSONRPCError(RPC_WALLET_ERROR, "Could not sign the transaction.");
+    }
+    return mtx;
+}
+
+static std::string BroadcastRoomTx(const JSONRPCRequest& request, const CMutableTransaction& mtx)
+{
+    {
+        LOCK(cs_main);
+        CValidationState state;
+        if (!CheckSpecialTx(CTransaction(mtx), ::ChainActive().Tip(), state, ::ChainstateActive().CoinsTip(), false)) {
+            throw JSONRPCError(RPC_INTERNAL_ERROR, FormatStateMessage(state));
+        }
+    }
+    JSONRPCRequest send_req(request);
+    send_req.params.setArray();
+    send_req.params.push_back(EncodeHexTx(CTransaction(mtx)));
+    return sendrawtransaction(send_req).get_str();
+}
+
+/** The applied result must be what the RPC promised, or nothing is sent. */
+static void CheckApplied(const roomnames::ApplyResult& result, roomnames::TxKind expected, const char* what)
+{
+    if (result.kind != expected) {
+        throw JSONRPCError(RPC_INTERNAL_ERROR,
+            strprintf("The transaction built would not %s under the room name rules; it was not sent. "
+                      "Check that no admin-script coin is in this wallet.", what));
+    }
+}
+
+/** Label a wallet-owned owner address so coin selection and SMSG leave it alone. */
+static void LabelOwnerAddress(CWallet& wallet, const CPubKey& owner, const std::string& normalised)
+    EXCLUSIVE_LOCKS_REQUIRED(wallet.cs_wallet)
+{
+    const CTxDestination dest = PKHash(owner);
+    if (!(wallet.IsMine(dest) & ISMINE_SPENDABLE)) return;
+    const auto it = wallet.mapAddressBook.find(dest);
+    if (it != wallet.mapAddressBook.end() &&
+        it->second.name.compare(0, ROOM_OWNER_LABEL_PREFIX.size(), ROOM_OWNER_LABEL_PREFIX) == 0) return;
+    wallet.SetAddressBook(dest, ROOM_OWNER_LABEL_PREFIX + normalised, "receive");
+}
+
+static UniValue smsgregistername(const JSONRPCRequest& request)
+{
+    if (request.fHelp || request.params.size() < 1 || request.params.size() > 6)
+        throw std::runtime_error(
+            "smsgregistername \"name\" ( flags retention_days \"owner_pubkey\" subscribe owner_coin )\n"
+            "\nRegister a free room name: a room transaction that pays the name fee to the budget\n"
+            "and leaves an owner coin for later updates. Never returns a private key.\n"
+            "Requires the wallet to be unlocked.\n"
+            "\nArguments:\n"
+            "1. \"name\"           (string, required) The name as it should be displayed.\n"
+            "2. flags            (numeric, optional, default=1) 0=private, 1=open, 2=moderated, 3=both.\n"
+            "3. retention_days   (numeric, optional, default=31) Message retention, 1-31 days.\n"
+            "4. \"owner_pubkey\"   (string, optional) Owner key. Default: a new key from this wallet,\n"
+            "                    labelled \"roomowner:<normalised name>\". Its coins are kept out of\n"
+            "                    automatic coin selection and the key out of SMSG.\n"
+            "5. subscribe        (boolean, optional, default=false) Subscribe to the room topic.\n"
+            "6. owner_coin       (numeric, optional, default=0.001) Amount of the owner coin.\n"
+            "\nResult:\n"
+            "{\n"
+            "  \"txid\": \"...\", \"name\": \"...\", \"normalised\": \"...\", \"topic\": \"...\",\n"
+            "  \"owner_pubkey\": \"...\", \"owner_address\": \"...\",\n"
+            "  \"fee\": x.xxx,             (numeric) name fee paid to the budget (network fee not included)\n"
+            "  \"projected_expiry\": n     (numeric) expiry if the transaction is in the next block\n"
+            "}\n"
+            "\nExamples:\n"
+            + HelpExampleCli("smsgregistername", "\"London\"")
+            + HelpExampleCli("smsgregistername", "\"London\" 3 14"));
+
+    std::shared_ptr<CWallet> const wallet = GetWalletForJSONRPCRequest(request);
+    if (!wallet) throw JSONRPCError(RPC_WALLET_ERROR, "Wallet not available.");
+    CWallet* const pwallet = wallet.get();
+
+    const std::string raw = request.params[0].get_str();
+    const std::string normalised = NormaliseNameOrThrow(request.params[0]);
+    const uint32_t flags = request.params[1].isNull() ? uint32_t(SMSG_ROOM_OPEN) : ParseRoomFlags(request.params[1]);
+    const uint32_t retention = request.params[2].isNull() ? 31 : ParseRetentionDays(request.params[2]);
+    std::optional<CPubKey> owner;
+    if (!request.params[3].isNull()) owner = ParseOwnerPubKey(request.params[3], "owner_pubkey");
+    const bool subscribe = !request.params[4].isNull() && request.params[4].get_bool();
+    const CAmount owner_coin = request.params[5].isNull() ? ROOM_OWNER_COIN_DEFAULT : AmountFromValue(request.params[5]);
+
+    const roomnames::Params& params = Params().RoomNames();
+    EnsureNameIndexReady();
+    pwallet->BlockUntilSyncedToCurrentChain();
+    int height = -1;
+    std::optional<roomnames::NameRecord> rec = FindNameOrThrow(normalised, height);
+    const int next = NextNameHeightOrThrow(height);
+    EnsureNamesActiveAt(next);
+    if (params.budgetScript.empty()) throw JSONRPCError(RPC_MISC_ERROR, "Room names are not active on this network.");
+    const roomnames::State state = roomnames::GetState(rec ? &*rec : nullptr, next, params);
+    if (state != roomnames::State::FREE) {
+        throw JSONRPCError(RPC_INVALID_PARAMETER, strprintf("The name is not free (%s).", RoomNameStateName(state)));
+    }
+    EnsureNameNotInMempool(request, normalised);
+
+    EnsureWalletIsUnlocked(pwallet);
+    CMutableTransaction mtx;
+    std::optional<roomnames::NameRecord> after = rec;
+    {
+    // Released before broadcasting: sendrawtransaction waits for the wallet's
+    // mempool callback, which takes cs_wallet.
+    LOCK(pwallet->cs_wallet);
+
+    if (!owner) {
+        CTxDestination dest;
+        std::string error;
+        if (!pwallet->GetNewDestination(ROOM_OWNER_LABEL_PREFIX + normalised, dest, error)) {
+            throw JSONRPCError(RPC_WALLET_KEYPOOL_RAN_OUT, error);
+        }
+        const PKHash* pkhash = std::get_if<PKHash>(&dest);
+        LegacyScriptPubKeyMan* spk_man = pwallet->GetLegacyScriptPubKeyMan();
+        CPubKey pubkey;
+        if (!pkhash || !spk_man || !spk_man->GetPubKey(CKeyID(*pkhash), pubkey) || !pubkey.IsCompressed()) {
+            throw JSONRPCError(RPC_WALLET_ERROR, "Could not create a compressed owner key.");
+        }
+        owner = pubkey;
+    }
+
+    const CTxOut owner_out(owner_coin, GetScriptForDestination(PKHash(*owner)));
+    if (owner_coin <= 0 || IsDust(owner_out, ::dustRelayFee)) {
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "owner_coin is too small (dust).");
+    }
+
+    CSmsgRoomTx payload;
+    payload.nVersion = CSmsgRoomTx::CURRENT_VERSION;
+    payload.nFlags = flags;
+    payload.vchRoomPubKey.assign(owner->begin(), owner->end());
+    payload.nRetentionDays = retention;
+    payload.nMaxMembers = 0;
+
+    const std::vector<CTxOut> outputs{
+        CTxOut(0, CScript() << OP_RETURN << std::vector<uint8_t>(raw.begin(), raw.end())),
+        CTxOut(params.nRoomNameFee, params.budgetScript),
+        owner_out,
+    };
+    CCoinControl coin_control;
+    mtx = FundAndSignRoomTx(*pwallet, outputs, payload, coin_control);
+
+    // Simulate the next block.
+    const roomnames::ApplyResult applied =
+        roomnames::ApplyTx(CTransaction(mtx), SpentFromWallet(*pwallet, mtx), next, params, after);
+    CheckApplied(applied, roomnames::TxKind::REGISTER, "register the name");
+    LabelOwnerAddress(*pwallet, *owner, normalised);
+    }
+
+    const std::string txid = BroadcastRoomTx(request, mtx);
+    const std::string topic = "omega.room." + txid.substr(0, 12);
+    if (subscribe && smsg::fSecMsgEnabled) {
+        std::string error;
+        smsgModule.SubscribeTopic(topic, error);
+    }
+
+    UniValue result(UniValue::VOBJ);
+    result.pushKV("txid", txid);
+    result.pushKV("name", raw);
+    result.pushKV("normalised", normalised);
+    result.pushKV("topic", topic);
+    result.pushKV("owner_pubkey", HexStr(*owner));
+    result.pushKV("owner_address", EncodeDestination(PKHash(*owner)));
+    result.pushKV("fee", ValueFromAmount(params.nRoomNameFee));
+    result.pushKV("projected_expiry", after->expiry);
+    return result;
+}
+
+static UniValue smsgupdatename(const JSONRPCRequest& request)
+{
+    if (request.fHelp || request.params.size() != 2)
+        throw std::runtime_error(
+            "smsgupdatename \"name\" {\"renew\":bool, \"flags\":n, \"retention_days\":n, \"new_owner_pubkey\":\"hex\"}\n"
+            "\nUpdate a name this wallet owns: renew the lease, change flags or retention, or\n"
+            "transfer it. Spends the owner coin and leaves a new one for the resulting owner.\n"
+            "Requires the wallet to be unlocked.\n"
+            "\nArguments:\n"
+            "1. \"name\"                 (string, required) The name.\n"
+            "2. options                (object, required)\n"
+            "   \"renew\"                (boolean, default=false) Pay the name fee to extend the lease.\n"
+            "                          Only inside the renewal window or in grace.\n"
+            "   \"flags\"                (numeric, default=current) 0=private, 1=open, 2=moderated, 3=both.\n"
+            "   \"retention_days\"       (numeric, default=current) 1-31.\n"
+            "   \"new_owner_pubkey\"     (string, default=current owner) Transfer to this key.\n"
+            "\nResult:\n"
+            "{\n"
+            "  \"txid\": \"...\", \"normalised\": \"...\", \"renewed\": bool,\n"
+            "  \"owner_pubkey\": \"...\", \"owner_address\": \"...\", \"flags\": n, \"retention_days\": n,\n"
+            "  \"fee\": x.xxx,             (numeric) name fee paid (0 without renew)\n"
+            "  \"projected_expiry\": n     (numeric) expiry if the transaction is in the next block\n"
+            "}\n"
+            "\nExamples:\n"
+            + HelpExampleCli("smsgupdatename", "\"London\" '{\"renew\":true}'")
+            + HelpExampleCli("smsgupdatename", "\"London\" '{\"new_owner_pubkey\":\"02...\"}'"));
+
+    std::shared_ptr<CWallet> const wallet = GetWalletForJSONRPCRequest(request);
+    if (!wallet) throw JSONRPCError(RPC_WALLET_ERROR, "Wallet not available.");
+    CWallet* const pwallet = wallet.get();
+
+    const std::string normalised = NormaliseNameOrThrow(request.params[0]);
+    const UniValue& options = request.params[1].get_obj();
+    RPCTypeCheckObj(options,
+        {
+            {"renew", UniValueType(UniValue::VBOOL)},
+            {"flags", UniValueType(UniValue::VNUM)},
+            {"retention_days", UniValueType(UniValue::VNUM)},
+            {"new_owner_pubkey", UniValueType(UniValue::VSTR)},
+        }, true, true);
+    const bool renew = !options["renew"].isNull() && options["renew"].get_bool();
+
+    const roomnames::Params& params = Params().RoomNames();
+    EnsureNameIndexReady();
+    pwallet->BlockUntilSyncedToCurrentChain();
+    int height = -1;
+    const std::optional<roomnames::NameRecord> rec = FindNameOrThrow(normalised, height);
+    const int next = NextNameHeightOrThrow(height);
+    if (renew) EnsureNamesActiveAt(next);
+    const roomnames::State state = roomnames::GetState(rec ? &*rec : nullptr, next, params);
+    if (state == roomnames::State::FREE) {
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "The name is free: nobody owns it. Use smsgregistername.");
+    }
+    if (renew) {
+        if (params.budgetScript.empty()) throw JSONRPCError(RPC_MISC_ERROR, "Room names are not active on this network.");
+        if (state == roomnames::State::OWNED && int64_t{next} < int64_t{rec->expiry} - params.nRenewWindow) {
+            throw JSONRPCError(RPC_INVALID_PARAMETER,
+                strprintf("Too early to renew: the renewal window opens at height %d.", int64_t{rec->expiry} - params.nRenewWindow));
+        }
+    }
+
+    const CPubKey current_owner(rec->owner_pubkey);
+    const CPubKey new_owner = options["new_owner_pubkey"].isNull()
+        ? current_owner : ParseOwnerPubKey(options["new_owner_pubkey"], "new_owner_pubkey");
+    const uint32_t flags = options["flags"].isNull() ? rec->flags : ParseRoomFlags(options["flags"]);
+    const uint32_t retention = options["retention_days"].isNull() ? rec->retention_days : ParseRetentionDays(options["retention_days"]);
+    if (!renew && new_owner == current_owner && flags == rec->flags && retention == rec->retention_days) {
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "Nothing to update.");
+    }
+    EnsureNameNotInMempool(request, normalised);
+
+    EnsureWalletIsUnlocked(pwallet);
+    CMutableTransaction mtx;
+    std::optional<roomnames::NameRecord> after = rec;
+    bool renewed = false;
+    {
+    // Released before broadcasting (see smsgregistername).
+    LOCK(pwallet->cs_wallet);
+
+    LegacyScriptPubKeyMan* spk_man = pwallet->GetLegacyScriptPubKeyMan();
+    if (!spk_man || !spk_man->HaveKey(current_owner.GetID())) {
+        throw JSONRPCError(RPC_WALLET_ERROR, "The owner key of this name is not in this wallet.");
+    }
+
+    // The owner coin: the smallest unspent wallet output to the owner address.
+    const CScript owner_script = GetScriptForDestination(PKHash(current_owner));
+    std::vector<COutput> coins;
+    {
+        CCoinControl list_control;
+        list_control.m_include_room_owner_coins = true;
+        pwallet->AvailableCoins(coins, true, &list_control);
+    }
+    std::optional<COutput> owner_coin;
+    for (const COutput& out : coins) {
+        const CTxOut& txout = out.tx->tx->vout[out.i];
+        if (txout.scriptPubKey != owner_script || !out.fSpendable) continue;
+        if (!owner_coin || txout.nValue < owner_coin->tx->tx->vout[owner_coin->i].nValue) owner_coin = out;
+    }
+    if (!owner_coin) {
+        throw JSONRPCError(RPC_WALLET_ERROR,
+            "No spendable output to the owner address " + EncodeDestination(PKHash(current_owner)) +
+            " in this wallet. Send a small amount there and retry.");
+    }
+
+    CSmsgRoomTx payload;
+    payload.nVersion = CSmsgRoomTx::CURRENT_VERSION;
+    payload.nFlags = flags;
+    payload.vchRoomPubKey.assign(new_owner.begin(), new_owner.end());
+    payload.nRetentionDays = retention;
+    payload.nMaxMembers = 0;
+
+    std::vector<CTxOut> outputs{CTxOut(0, CScript() << OP_RETURN << std::vector<uint8_t>(rec->display.begin(), rec->display.end()))};
+    if (renew) outputs.emplace_back(params.nRoomNameFee, params.budgetScript);
+    outputs.emplace_back(ROOM_OWNER_COIN_DEFAULT, GetScriptForDestination(PKHash(new_owner)));
+
+    CCoinControl coin_control;
+    coin_control.Select(COutPoint(owner_coin->tx->GetHash(), owner_coin->i));
+    coin_control.fAllowOtherInputs = true;
+    mtx = FundAndSignRoomTx(*pwallet, outputs, payload, coin_control);
+
+    const roomnames::ApplyResult applied =
+        roomnames::ApplyTx(CTransaction(mtx), SpentFromWallet(*pwallet, mtx), next, params, after);
+    CheckApplied(applied, roomnames::TxKind::UPDATE, "update the name");
+    if (applied.renewed != renew || after->owner_pubkey != payload.vchRoomPubKey ||
+        after->flags != flags || after->retention_days != retention) {
+        throw JSONRPCError(RPC_INTERNAL_ERROR, "The transaction built would not apply as requested; it was not sent.");
+    }
+    renewed = applied.renewed;
+    LabelOwnerAddress(*pwallet, new_owner, normalised);
+    }
+
+    const std::string txid = BroadcastRoomTx(request, mtx);
+
+    UniValue result(UniValue::VOBJ);
+    result.pushKV("txid", txid);
+    result.pushKV("normalised", normalised);
+    result.pushKV("renewed", renewed);
+    result.pushKV("owner_pubkey", HexStr(new_owner));
+    result.pushKV("owner_address", EncodeDestination(PKHash(new_owner)));
+    result.pushKV("flags", int64_t{flags});
+    result.pushKV("retention_days", int64_t{retention});
+    result.pushKV("fee", ValueFromAmount(renew ? params.nRoomNameFee : 0));
+    result.pushKV("projected_expiry", after->expiry);
+    return result;
+}
+
+static UniValue smsgadminname(const JSONRPCRequest& request)
+{
+    if (request.fHelp || request.params.size() < 2 || request.params.size() > 4)
+        throw std::runtime_error(
+            "smsgadminname \"name\" \"owner_pubkey\" ( flags retention_days )\n"
+            "\nBuild an UNSIGNED admin override that gives the name to owner_pubkey, in any state.\n"
+            "It spends an output to the admin script, which this wallet must watch (importaddress\n"
+            "\"<redeem script hex>\" \"\" true true), and sends the remainder back to the admin script.\n"
+            "Sign it offline with 2 of the 3 admin keys:\n"
+            "  PSBT: walletprocesspsbt on each signer, then combinepsbt, finalizepsbt and sendrawtransaction.\n"
+            "  Raw:  signrawtransactionwithkey \"hex\" '[\"key\"]' prevtxs on each signer in turn, then sendrawtransaction.\n"
+            "\nArguments:\n"
+            "1. \"name\"           (string, required) The name as it should be displayed.\n"
+            "2. \"owner_pubkey\"   (string, required) The new owner key.\n"
+            "3. flags            (numeric, optional, default=current or 1) 0=private, 1=open, 2=moderated, 3=both.\n"
+            "4. retention_days   (numeric, optional, default=current or 31) 1-31.\n"
+            "\nResult:\n"
+            "{\n"
+            "  \"psbt\": \"...\",            (string) base64 PSBT\n"
+            "  \"hex\": \"...\",             (string) the same transaction, unsigned\n"
+            "  \"prevtxs\": [ {\"txid\",\"vout\",\"scriptPubKey\",\"redeemScript\",\"amount\"} ]  for signrawtransactionwithkey\n"
+            "  \"normalised\": \"...\", \"owner_pubkey\": \"...\", \"owner_address\": \"...\",\n"
+            "  \"network_fee\": x.xxx, \"projected_expiry\": n\n"
+            "}\n"
+            "\nExamples:\n"
+            + HelpExampleCli("smsgadminname", "\"London\" \"02...\""));
+
+    std::shared_ptr<CWallet> const wallet = GetWalletForJSONRPCRequest(request);
+    if (!wallet) throw JSONRPCError(RPC_WALLET_ERROR, "Wallet not available.");
+    CWallet* const pwallet = wallet.get();
+
+    const std::string raw = request.params[0].get_str();
+    const std::string normalised = NormaliseNameOrThrow(request.params[0]);
+    const CPubKey owner = ParseOwnerPubKey(request.params[1], "owner_pubkey");
+
+    const roomnames::Params& params = Params().RoomNames();
+    EnsureNameIndexReady();
+    pwallet->BlockUntilSyncedToCurrentChain();
+    int height = -1;
+    const std::optional<roomnames::NameRecord> rec = FindNameOrThrow(normalised, height);
+    const int next = NextNameHeightOrThrow(height);
+    EnsureNamesActiveAt(next);
+    if (params.adminScript.empty()) throw JSONRPCError(RPC_MISC_ERROR, "Room name admin overrides are not active on this network.");
+    const uint32_t flags = !request.params[2].isNull() ? ParseRoomFlags(request.params[2]) : rec ? rec->flags : uint32_t(SMSG_ROOM_OPEN);
+    const uint32_t retention = !request.params[3].isNull() ? ParseRetentionDays(request.params[3]) : rec ? rec->retention_days : 31;
+    EnsureNameNotInMempool(request, normalised);
+
+    LOCK(pwallet->cs_wallet);
+
+    // The largest confirmed output to the admin script that this wallet watches.
+    std::vector<COutput> coins;
+    {
+        CCoinControl list_control;
+        list_control.fAllowWatchOnly = true;
+        list_control.m_include_room_owner_coins = true;
+        pwallet->AvailableCoins(coins, true, &list_control, 1, MAX_MONEY, MAX_MONEY, 0, 1);
+    }
+    std::optional<COutput> admin_coin;
+    for (const COutput& out : coins) {
+        const CTxOut& txout = out.tx->tx->vout[out.i];
+        if (txout.scriptPubKey != params.adminScript) continue;
+        if (!admin_coin || txout.nValue > admin_coin->tx->tx->vout[admin_coin->i].nValue) admin_coin = out;
+    }
+    if (!admin_coin) {
+        throw JSONRPCError(RPC_WALLET_ERROR,
+            "This wallet watches no confirmed output to the admin script. Import the admin redeem script with "
+            "importaddress \"<redeem script hex>\" \"\" true true, and fund the admin address.");
+    }
+    const CTxOut admin_out = admin_coin->tx->tx->vout[admin_coin->i];
+
+    CSmsgRoomTx payload;
+    payload.nVersion = CSmsgRoomTx::CURRENT_VERSION;
+    payload.nFlags = flags;
+    payload.vchRoomPubKey.assign(owner.begin(), owner.end());
+    payload.nRetentionDays = retention;
+    payload.nMaxMembers = 0;
+
+    CMutableTransaction mtx;
+    mtx.nVersion = 3;
+    mtx.nType = TRANSACTION_SMSG_ROOM;
+    mtx.vin.emplace_back(COutPoint(admin_coin->tx->GetHash(), admin_coin->i));
+    mtx.vout.emplace_back(0, CScript() << OP_RETURN << std::vector<uint8_t>(raw.begin(), raw.end()));
+    mtx.vout.emplace_back(ROOM_OWNER_COIN_DEFAULT, GetScriptForDestination(PKHash(owner)));
+    mtx.vout.emplace_back(0, params.adminScript);
+    SetTxPayload(mtx, payload);
+
+    // Fee for the signed size: a 2-of-3 P2SH scriptSig is at most 254 bytes.
+    static constexpr unsigned int MULTISIG_2OF3_SCRIPTSIG_MAX = 260;
+    const unsigned int size = ::GetSerializeSize(mtx, PROTOCOL_VERSION) + MULTISIG_2OF3_SCRIPTSIG_MAX;
+    CCoinControl fee_control;
+    const CAmount network_fee = GetMinimumFee(*pwallet, size, fee_control, nullptr);
+    mtx.vout[2].nValue = admin_out.nValue - ROOM_OWNER_COIN_DEFAULT - network_fee;
+    if (mtx.vout[2].nValue <= 0 || IsDust(mtx.vout[2], ::dustRelayFee)) {
+        throw JSONRPCError(RPC_WALLET_INSUFFICIENT_FUNDS, "The admin output is too small to pay the owner coin and the fee.");
+    }
+
+    std::optional<roomnames::NameRecord> after = rec;
+    const roomnames::ApplyResult applied = roomnames::ApplyTx(CTransaction(mtx), {admin_out}, next, params, after);
+    CheckApplied(applied, roomnames::TxKind::ADMIN, "override the name");
+
+    PartiallySignedTransaction psbtx(mtx);
+    bool complete = false;
+    const TransactionError err = FillPSBT(pwallet, psbtx, complete, SIGHASH_ALL, false, true);
+    if (err != TransactionError::OK) throw JSONRPCTransactionError(err);
+    CDataStream ss_psbt(SER_NETWORK, PROTOCOL_VERSION);
+    ss_psbt << psbtx;
+
+    UniValue prevtx(UniValue::VOBJ);
+    prevtx.pushKV("txid", admin_coin->tx->GetHash().GetHex());
+    prevtx.pushKV("vout", admin_coin->i);
+    prevtx.pushKV("scriptPubKey", HexStr(admin_out.scriptPubKey));
+    CTxDestination admin_dest;
+    CScript redeem;
+    const SigningProvider* provider = pwallet->GetSigningProvider(admin_out.scriptPubKey);
+    if (ExtractDestination(admin_out.scriptPubKey, admin_dest) && std::get_if<ScriptHash>(&admin_dest) && provider &&
+        provider->GetCScript(CScriptID(*std::get_if<ScriptHash>(&admin_dest)), redeem)) {
+        prevtx.pushKV("redeemScript", HexStr(redeem));
+    }
+    prevtx.pushKV("amount", ValueFromAmount(admin_out.nValue));
+    UniValue prevtxs(UniValue::VARR);
+    prevtxs.push_back(prevtx);
+
+    UniValue result(UniValue::VOBJ);
+    result.pushKV("psbt", EncodeBase64(ss_psbt.str()));
+    result.pushKV("hex", EncodeHexTx(CTransaction(mtx)));
+    result.pushKV("prevtxs", prevtxs);
+    result.pushKV("normalised", normalised);
+    result.pushKV("owner_pubkey", HexStr(owner));
+    result.pushKV("owner_address", EncodeDestination(PKHash(owner)));
+    result.pushKV("flags", int64_t{flags});
+    result.pushKV("retention_days", int64_t{retention});
+    result.pushKV("network_fee", ValueFromAmount(network_fee));
+    result.pushKV("projected_expiry", after->expiry);
+    return result;
+}
+
+#endif // ENABLE_WALLET
+
 static UniValue smsgjoinroom(const JSONRPCRequest &request)
 {
     if (request.fHelp || request.params.size() < 1 || request.params.size() > 2)
@@ -3619,6 +4394,13 @@ static const CRPCCommand commands[] =
     { "smsg",               "smsgcreateroom",         &smsgcreateroom,         {"name","flags","retention_days"} },
     { "smsg",               "smsglistrooms",          &smsglistrooms,          {"flags_filter","include_updates"} },
     { "smsg",               "smsggetroominfo",        &smsggetroominfo,        {"room_txid"} },
+    { "smsg",               "smsgnameinfo",           &smsgnameinfo,           {"name"} },
+    { "smsg",               "smsglistnames",          &smsglistnames,          {"options"} },
+#ifdef ENABLE_WALLET
+    { "smsg",               "smsgregistername",       &smsgregistername,       {"name","flags","retention_days","owner_pubkey","subscribe","owner_coin"} },
+    { "smsg",               "smsgupdatename",         &smsgupdatename,         {"name","options"} },
+    { "smsg",               "smsgadminname",          &smsgadminname,          {"name","owner_pubkey","flags","retention_days"} },
+#endif
     { "smsg",               "smsgjoinroom",           &smsgjoinroom,           {"room_txid","privkey_wif"} },
     // Message anchoring (Phase 1 — Documentchain integration)
     { "smsg",               "anchormsg",              &anchormsg,              {"msghash","prevhash"} },

@@ -90,6 +90,11 @@ static const CAmount HIGH_MAX_TX_FEE = 100 * HIGH_TX_FEE_PER_KB;
 //! if set, all keys will be derived by using BIP39/BIP44
 static const bool DEFAULT_USE_HD_WALLET = false;
 
+//! Label prefix of room name owner addresses ("roomowner:<name>"). Outputs to
+//! them are owner coins: automatic coin selection skips them, and SMSG never
+//! scans with their keys.
+static const std::string ROOM_OWNER_LABEL_PREFIX = "roomowner:";
+
 class CCoinControl;
 class CKey;
 class COutput;
@@ -896,6 +901,8 @@ public:
     std::vector<OutputGroup> GroupOutputs(const std::vector<COutput>& outputs, bool single_coin) const;
 
     bool IsLockedCoin(uint256 hash, unsigned int n) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    /** True if txout pays an address labelled ROOM_OWNER_LABEL_PREFIX (a room name owner coin). */
+    bool IsRoomOwnerOutput(const CTxOut& txout) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
     void LockCoin(const COutPoint& output) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
     void UnlockCoin(const COutPoint& output) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
     void UnlockAllCoins() EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);

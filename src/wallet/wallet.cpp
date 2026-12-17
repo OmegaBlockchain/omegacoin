@@ -2578,6 +2578,12 @@ void CWallet::AvailableCoins(std::vector<COutput> &vCoins, bool fOnlySafe, const
             if (IsLockedCoin(wtxid, i) && nCoinType != CoinType::ONLY_MASTERNODE_COLLATERAL)
                 continue;
 
+            // Room name owner coins prove ownership in the next update: only
+            // use one when it is selected explicitly.
+            if (!(coinControl && (coinControl->m_include_room_owner_coins || coinControl->IsSelected(COutPoint(wtxid, i)))) &&
+                IsRoomOwnerOutput(pcoin->tx->vout[i]))
+                continue;
+
             if (IsSpent(wtxid, i))
                 continue;
 
@@ -3099,6 +3105,8 @@ std::vector<CompactTallyItem> CWallet::SelectCoinsGroupedByAddresses(bool fSkipD
             if (nMaxOupointsPerAddress != -1 && itTallyItem != mapTally.end() && int64_t(itTallyItem->second.vecInputCoins.size()) >= nMaxOupointsPerAddress) continue;
 
             if(IsSpent(outpoint.hash, i) || IsLockedCoin(outpoint.hash, i)) continue;
+            // Never hand room name owner coins to CoinJoin (they are preset inputs there).
+            if (IsRoomOwnerOutput(wtx.tx->vout[i])) continue;
 
             if(fSkipDenominated && CCoinJoin::IsDenominatedAmount(wtx.tx->vout[i].nValue)) continue;
 
@@ -4114,6 +4122,15 @@ void CWallet::UnlockAllCoins()
 {
     AssertLockHeld(cs_wallet);
     setLockedCoins.clear();
+}
+
+bool CWallet::IsRoomOwnerOutput(const CTxOut& txout) const
+{
+    AssertLockHeld(cs_wallet);
+    CTxDestination dest;
+    if (!ExtractDestination(txout.scriptPubKey, dest)) return false;
+    const auto it = mapAddressBook.find(dest);
+    return it != mapAddressBook.end() && it->second.name.compare(0, ROOM_OWNER_LABEL_PREFIX.size(), ROOM_OWNER_LABEL_PREFIX) == 0;
 }
 
 bool CWallet::IsLockedCoin(uint256 hash, unsigned int n) const

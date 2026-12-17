@@ -171,6 +171,13 @@ them from `nSchnorrHeight`. The functional tests need the `dash_hash` module
 Also: the `depends` libevent no longer links against the current glibc
 (`sysctl`); builds currently use the system libraries.
 
+Also failing before this task (found in step 5, identical on the guix
+build of `dcbd2dd`), added to the same separate task: functional
+`wallet_basic.py`, `rpc_psbt.py` and `wallet_labels.py` (Dash reward and
+fee values), and `test/lint/check-rpc-mappings.py` (does not parse
+`src/smsg/rpcsmessage.cpp`, so every `smsg*` conversion entry fails with
+`KeyError`).
+
 
 10. Decisions (Rob, review of steps 2 and 3, 17 December 2026)
 -------------------------------------------------------------
@@ -217,3 +224,17 @@ Also: the `depends` libevent no longer links against the current glibc
   every other error. After step 7, a separate commit adds one prune lock
   shared by both indexes, and makes `SmsgRoomIndex` skip blocks below its
   floor.
+
+12. Decisions (Rob, review of step 5, 17 December 2026)
+-----------------------------------------------------
+
+* `OP_CHECKDATASIG` fix: its own commit upstream (`04c5c7a`), reviewed;
+  block validation unchanged.
+* Owner key from the wallet keypool, labelled `roomowner:<normalised>`;
+  `smsgregistername` takes an optional `owner_coin` amount. Step 7 notes
+  that with HD off a wallet backup only holds keys created before it, so
+  owners back up after registering.
+* Receiving a name: the receiver creates its key with
+  `getnewaddress "roomowner:<name>"` and sends the public key from
+  `getaddressinfo`, so the label exists before the owner coin arrives (no
+  manual `setlabel`). Documented in step 7 and in spec AP-06.

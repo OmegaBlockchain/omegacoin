@@ -85,6 +85,12 @@ private:
     std::map<std::string, std::optional<roomnames::NameRecord>> m_dirty_names GUARDED_BY(m_mutex);
     std::map<uint256, std::optional<RoomTxInfo>> m_dirty_txs GUARDED_BY(m_mutex);
     std::map<uint256, std::optional<NameIndexUndo>> m_dirty_undo GUARDED_BY(m_mutex);
+    //! Flush after a block once this many changes are pending (bounds memory between commits).
+    size_t m_flush_threshold GUARDED_BY(m_mutex){DEFAULT_FLUSH_THRESHOLD};
+
+    size_t DirtyEntriesLocked() const EXCLUSIVE_LOCKS_REQUIRED(m_mutex);
+    /** Flush if the pending changes reached m_flush_threshold. Takes cs_main, then m_mutex. */
+    void MaybeFlush() EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
 
     void Fail(const std::string& reason) EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
     bool PrepareState(std::string& error) EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
@@ -139,6 +145,10 @@ public:
 
     /** Tests only: the next block written throws, as a rules bug would. */
     void InjectFailureForTesting() EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
+    void SetFlushThresholdForTesting(size_t threshold) EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
+    size_t DirtyEntriesForTesting() const EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
+
+    static constexpr size_t DEFAULT_FLUSH_THRESHOLD = 10000;
 };
 
 /// The global SMSG name index. May be null.

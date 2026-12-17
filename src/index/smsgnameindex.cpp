@@ -12,6 +12,7 @@
 #include <tinyformat.h>
 #include <undo.h>
 #include <util/system.h>
+#include <util/time.h>
 #include <validation.h>
 
 #include <algorithm>
@@ -357,6 +358,7 @@ bool SmsgNameIndex::WriteBlockInner(const CBlock& block, const CBlockIndex* pind
 
     const roomnames::Params& params = Params().RoomNames();
     const int h = pindex->nHeight;
+    const int64_t time_start = GetTimeMicros();
 
     std::vector<size_t> room_txs;
     for (size_t i = 0; i < block.vtx.size(); ++i) {
@@ -381,6 +383,7 @@ bool SmsgNameIndex::WriteBlockInner(const CBlock& block, const CBlockIndex* pind
             for (const Coin& coin : block_undo.vtxundo[i - 1].vprevout) spent[i].push_back(coin.out);
         }
     }
+    const int64_t time_undo = GetTimeMicros();
 
     LOCK(m_mutex);
     if (m_failed) return true;
@@ -417,7 +420,13 @@ bool SmsgNameIndex::WriteBlockInner(const CBlock& block, const CBlockIndex* pind
         m_dirty_txs[tx.GetHash()] = info;
         undo.txids.push_back(tx.GetHash());
     }
-    if (!room_txs.empty()) m_dirty_undo[pindex->GetBlockHash()] = undo;
+    if (!room_txs.empty()) {
+        m_dirty_undo[pindex->GetBlockHash()] = undo;
+        const int64_t time_end = GetTimeMicros();
+        LogPrint(BCLog::BENCHMARK, "%s: block %d: %u room transactions, %u names: undo read %.3fms, rules and records %.3fms, total %.3fms\n",
+                 GetName(), h, room_txs.size(), undo.names.prev.size(), (time_undo - time_start) * 0.001,
+                 (time_end - time_undo) * 0.001, (time_end - time_start) * 0.001);
+    }
     m_applied = pindex;
     return true;
 }
@@ -431,9 +440,40 @@ bool SmsgNameIndex::WriteBlock(const CBlock& block, const CBlockIndex* pindex)
     } catch (const std::exception& e) {
         error = strprintf("exception at block %s: %s", pindex->GetBlockHash().ToString(), e.what());
     }
-    if (!ok) Fail(error);
+    if (!ok) {
+        Fail(error);
+    } else {
+        try {
+            MaybeFlush();
+        } catch (const std::exception& e) {
+            Fail(strprintf("exception while flushing at block %s: %s", pindex->GetBlockHash().ToString(), e.what()));
+        }
+    }
     // Never report failure to BaseIndex: it would stop the node (FatalError).
     return true;
+}
+
+size_t SmsgNameIndex::DirtyEntriesLocked() const
+{
+    AssertLockHeld(m_mutex);
+    return m_dirty_names.size() + m_dirty_txs.size() + m_dirty_undo.size();
+}
+
+void SmsgNameIndex::MaybeFlush()
+{
+    {
+        LOCK(m_mutex);
+        if (m_failed || DirtyEntriesLocked() < m_flush_threshold) return;
+    }
+    // Lock order everywhere: cs_main before m_mutex. WriteBlock never runs with cs_main held.
+    LOCK2(cs_main, m_mutex);
+    if (m_failed) return;
+    const size_t entries = DirtyEntriesLocked();
+    if (entries < m_flush_threshold) return;
+    const int64_t time_start = GetTimeMicros();
+    if (!FlushLocked()) return; // dirty state kept; retried after the next block or commit
+    LogPrint(BCLog::BENCHMARK, "%s: flushed %u changes at height %d in %.3fms\n", GetName(), entries,
+             m_applied ? m_applied->nHeight : -1, (GetTimeMicros() - time_start) * 0.001);
 }
 
 bool SmsgNameIndex::Rewind(const CBlockIndex* current_tip, const CBlockIndex* new_tip)
@@ -547,6 +587,18 @@ bool SmsgNameIndex::ListNames(roomnames::NameMap& names, int& applied_height) co
         }
     }
     return true;
+}
+
+void SmsgNameIndex::SetFlushThresholdForTesting(size_t threshold)
+{
+    LOCK(m_mutex);
+    m_flush_threshold = threshold;
+}
+
+size_t SmsgNameIndex::DirtyEntriesForTesting() const
+{
+    LOCK(m_mutex);
+    return DirtyEntriesLocked();
 }
 
 void SmsgNameIndex::InjectFailureForTesting()

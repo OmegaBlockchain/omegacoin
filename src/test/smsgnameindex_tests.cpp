@@ -544,6 +544,46 @@ BOOST_AUTO_TEST_CASE(failure_disables_index_not_node)
     BOOST_CHECK(FreshSnapshot() == rebuilt);
 }
 
+BOOST_AUTO_TEST_CASE(pending_changes_are_bounded)
+{
+    {
+        SmsgNameIndex index(1 << 20, false, true);
+        index.Start();
+        Sync(index);
+        ::ChainstateActive().ForceFlushStateToDisk();
+        SyncWithValidationInterfaceQueue();
+        BOOST_CHECK_EQUAL(index.DirtyEntriesForTesting(), 0U);
+
+        // Default threshold: a block's changes wait for the next commit.
+        Mine({RoomTx("London", alice, FEE)});
+        BOOST_CHECK(index.BlockUntilSyncedToCurrentChain());
+        BOOST_CHECK_EQUAL(index.DirtyEntriesForTesting(), 3U); // name, room tx, undo record
+
+        // Over the threshold: flushed right after the block, state and tip together.
+        index.SetFlushThresholdForTesting(5);
+        Mine({RoomTx("Paris", bob, FEE)});
+        BOOST_CHECK(index.BlockUntilSyncedToCurrentChain());
+        BOOST_CHECK_EQUAL(index.DirtyEntriesForTesting(), 0U);
+        // Stop without a commit, as in a crash.
+        index.Stop();
+        SyncWithValidationInterfaceQueue();
+    }
+    std::vector<uint8_t> resumed;
+    {
+        SmsgNameIndex index(1 << 20, false, false);
+        index.Start();
+        // Nothing to replay: the flushed tip is the chain tip.
+        BOOST_CHECK_EQUAL(index.AppliedHeight(), ::ChainActive().Height());
+        Sync(index);
+        BOOST_CHECK(Name(index, "paris").owner_pubkey == Pub(bob));
+        BOOST_CHECK(Name(index, "london").owner_pubkey == Pub(alice));
+        resumed = Snapshot(index);
+        index.Stop();
+        SyncWithValidationInterfaceQueue();
+    }
+    BOOST_CHECK(FreshSnapshot() == resumed);
+}
+
 BOOST_AUTO_TEST_CASE(unreadable_block_during_sync_disables_index_only)
 {
     Mine({RoomTx("London", alice, FEE)});

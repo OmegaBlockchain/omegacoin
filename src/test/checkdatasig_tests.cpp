@@ -12,6 +12,10 @@
 
 #include <array>
 
+#include <secp256k1.h>
+#include <secp256k1_extrakeys.h>
+#include <secp256k1_schnorrsig.h>
+
 typedef std::vector<uint8_t> valtype;
 typedef std::vector<valtype> stacktype;
 
@@ -228,6 +232,69 @@ BOOST_AUTO_TEST_CASE(checkdatasig_test)
                        ScriptError::SCRIPT_ERR_CHECKDATASIGVERIFY);
         }
     }
+}
+
+/**
+ * Regression for da61ce0 (Schnorr-aware OP_CHECKDATASIG).
+ *  - The public key encoding check runs before the empty-signature shortcut
+ *    again (STRICTENC: mempool policy only).
+ *  - CheckSignatureEncoding must stay inside the ECDSA path: it treats only
+ *    65-byte signatures as Schnorr, so under DERSIG (a block flag) it would
+ *    reject the 64-byte Schnorr signatures OP_CHECKDATASIG takes.
+ */
+BOOST_AUTO_TEST_CASE(checkdatasig_schnorr_and_empty_sig_pubkey)
+{
+    // Block validation flags from nSchnorrHeight (GetBlockScriptFlags; the
+    // helpers add SCRIPT_ENABLE_DIP0020_OPCODES). No STRICTENC, no NULLFAIL.
+    const uint32_t block_flags = SCRIPT_VERIFY_P2SH | SCRIPT_VERIFY_DERSIG |
+                                 SCRIPT_VERIFY_CHECKLOCKTIMEVERIFY | SCRIPT_VERIFY_CHECKSEQUENCEVERIFY |
+                                 SCRIPT_VERIFY_NULLDUMMY | SCRIPT_ENABLE_SCHNORR;
+    const uint32_t policy_flags = STANDARD_SCRIPT_VERIFY_FLAGS | SCRIPT_ENABLE_SCHNORR;
+
+    const valtype message{'o', 'm', 'e', 'g', 'a'};
+    uint8_t msg32[32];
+    CSHA256().Write(message.data(), message.size()).Finalize(msg32);
+
+    KeyData kd;
+    const valtype pubkeyC = ToByteVector(kd.pubkeyC);
+    const valtype pubkeyH = ToByteVector(kd.pubkeyH);
+
+    // BIP340 signature by the same key, over SHA256(message).
+    secp256k1_context* ctx = secp256k1_context_create(SECP256K1_CONTEXT_SIGN);
+    BOOST_REQUIRE(ctx);
+    secp256k1_keypair keypair;
+    BOOST_REQUIRE(secp256k1_keypair_create(ctx, &keypair, vchPrivkey));
+    valtype sig64(64);
+    BOOST_REQUIRE(secp256k1_schnorrsig_sign(ctx, sig64.data(), msg32, &keypair, nullptr));
+    secp256k1_context_destroy(ctx);
+
+    const CScript cds = CScript() << OP_CHECKDATASIG;
+    const CScript cdsv = CScript() << OP_CHECKDATASIGVERIFY;
+
+    // 64-byte Schnorr signature verifies under block and policy flags.
+    for (uint32_t flags : {block_flags, policy_flags}) {
+        CheckPass(flags, {sig64, message, pubkeyC}, cds, {{0x01}});
+        CheckPass(flags, {sig64, message, pubkeyC}, cdsv, {});
+    }
+
+    // Without SCRIPT_ENABLE_SCHNORR (before nSchnorrHeight) it is not DER.
+    CheckError(block_flags & ~SCRIPT_ENABLE_SCHNORR, {sig64, message, pubkeyC}, cds,
+               ScriptError::SCRIPT_ERR_SIG_DER);
+
+    // A wrong Schnorr signature: false, or NULLFAIL under policy.
+    valtype bad = sig64;
+    bad[10] ^= 0x01;
+    CheckPass(block_flags, {bad, message, pubkeyC}, cds, {{}});
+    CheckError(policy_flags, {bad, message, pubkeyC}, cds, ScriptError::SCRIPT_ERR_SIG_NULLFAIL);
+
+    // Empty signature with a hybrid public key: PUBKEYTYPE under STRICTENC
+    // (policy), with or without SCRIPT_ENABLE_SCHNORR ...
+    CheckError(policy_flags, {{}, message, pubkeyH}, cds, ScriptError::SCRIPT_ERR_PUBKEYTYPE);
+    CheckError(policy_flags & ~SCRIPT_ENABLE_SCHNORR, {{}, message, pubkeyH}, cds, ScriptError::SCRIPT_ERR_PUBKEYTYPE);
+    CheckError(policy_flags, {{}, message, pubkeyH}, cdsv, ScriptError::SCRIPT_ERR_PUBKEYTYPE);
+    // ... and unchanged under block flags: false, no error.
+    CheckPass(block_flags, {{}, message, pubkeyH}, cds, {{}});
+    CheckError(block_flags, {{}, message, pubkeyH}, cdsv, ScriptError::SCRIPT_ERR_CHECKDATASIGVERIFY);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

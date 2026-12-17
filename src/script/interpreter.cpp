@@ -1054,6 +1054,15 @@ bool EvalScript(std::vector<std::vector<unsigned char> >& stack, const CScript& 
                     valtype &vchMessage = stacktop(-2);
                     valtype &vchPubKey = stacktop(-1);
 
+                    // Public key encoding is checked for every signature,
+                    // including the empty one, as before Schnorr support.
+                    // Only STRICTENC makes it bite, and STRICTENC is mempool
+                    // policy, not a block flag.
+                    if (!CheckPubKeyEncoding(vchPubKey, flags, sigversion, serror)) {
+                        // serror is set
+                        return false;
+                    }
+
                     bool fSuccess = false;
                     if (vchSig.size()) {
                         valtype vchHash(32);
@@ -1071,9 +1080,12 @@ bool EvalScript(std::vector<std::vector<unsigned char> >& stack, const CScript& 
                                 fSuccess = xpubkey.VerifySchnorr(uint256(vchHash), vchSig);
                             }
                         } else {
-                            // ECDSA path (existing behaviour)
-                            if (!CheckSignatureEncoding(vchSig, flags, serror) ||
-                                !CheckPubKeyEncoding(vchPubKey, flags, sigversion, serror)) {
+                            // ECDSA path (existing behaviour). Signature
+                            // encoding stays here: CheckSignatureEncoding
+                            // only knows 65-byte Schnorr signatures, so under
+                            // DERSIG it would reject the 64-byte ones above.
+                            if (!CheckSignatureEncoding(vchSig, flags, serror)) {
+                                // serror is set
                                 return false;
                             }
                             fSuccess = CPubKey(vchPubKey).Verify(uint256(vchHash), vchSig);

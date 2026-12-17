@@ -138,6 +138,7 @@ BITCOIN_TESTS =\
   test/random_tests.cpp \
   test/ratecheck_tests.cpp \
   test/reverselock_tests.cpp \
+  test/room_names_tests.cpp \
   test/rpc_tests.cpp \
   test/sanity_tests.cpp \
   test/scheduler_tests.cpp \
@@ -153,6 +154,7 @@ BITCOIN_TESTS =\
   test/sigopcount_tests.cpp \
   test/skiplist_tests.cpp \
   test/smsg_tests.cpp \
+  test/smsgnameindex_tests.cpp \
   test/sock_tests.cpp \
   test/specialtx_tests.cpp \
   test/streams_tests.cpp \

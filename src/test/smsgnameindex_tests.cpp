@@ -1,0 +1,547 @@
+// Copyright (c) 2026 The Omega Core developers
+// Distributed under the MIT software license, see the accompanying
+// file COPYING or http://www.opensource.org/licenses/mit-license.php.
+
+// Name index integration (doc/TASK_room_names_daemon.md RD-03, RD-04, step 4):
+// sync, reorg rewind, restart consistency, failure isolation, chain params.
+
+#include <index/smsgnameindex.h>
+
+#include <chainparams.h>
+#include <consensus/validation.h>
+#include <crypto/sha256.h>
+#include <evo/smsgroomtx.h>
+#include <evo/specialtx.h>
+#include <key.h>
+#include <llmq/context.h>
+#include <script/sign.h>
+#include <script/signingprovider.h>
+#include <script/standard.h>
+#include <shutdown.h>
+#include <streams.h>
+#include <test/util/setup_common.h>
+#include <txmempool.h>
+#include <util/time.h>
+#include <util/validation.h>
+#include <validation.h>
+#include <version.h>
+
+#include <boost/test/unit_test.hpp>
+
+#include <memory>
+#include <string>
+#include <vector>
+
+using roomnames::NameRecord;
+
+namespace {
+
+constexpr CAmount FEE = 10 * COIN;
+constexpr CAmount OWNER_COIN = COIN / 1000;
+constexpr CAmount NETWORK_FEE = COIN / 10000;
+
+CKey KeyFromLabel(const std::string& label)
+{
+    uint8_t hash[CSHA256::OUTPUT_SIZE];
+    CSHA256().Write(reinterpret_cast<const uint8_t*>(label.data()), label.size()).Finalize(hash);
+    CKey key;
+    key.Set(hash, hash + sizeof(hash), true);
+    return key;
+}
+
+CScript P2PKH(const CKey& key) { return GetScriptForDestination(PKHash(key.GetPubKey())); }
+
+std::vector<uint8_t> Pub(const CKey& key)
+{
+    const CPubKey pk = key.GetPubKey();
+    return std::vector<uint8_t>(pk.begin(), pk.end());
+}
+
+struct Coin_ {
+    COutPoint outpoint;
+    CTxOut txout;
+};
+
+struct NameIndexSetup : public TestChain100Setup {
+    CKey alice, bob, carol;
+    CKey admin[3];
+    CScript admin_redeem;
+    CScript coinbase_script;
+    FillableSigningProvider keystore;
+    size_t next_coinbase{0};
+
+    NameIndexSetup()
+    {
+        alice.MakeNewKey(true);
+        bob.MakeNewKey(true);
+        carol.MakeNewKey(true);
+        for (int i = 0; i < 3; ++i) admin[i] = KeyFromLabel("omega regtest room names admin " + std::to_string(i + 1));
+        admin_redeem = GetScriptForMultisig(2, {admin[0].GetPubKey(), admin[1].GetPubKey(), admin[2].GetPubKey()});
+        coinbase_script = CScript() << ToByteVector(coinbaseKey.GetPubKey()) << OP_CHECKSIG;
+        for (const CKey* k : {&coinbaseKey, &alice, &bob, &carol, &admin[0], &admin[1], &admin[2]}) keystore.AddKey(*k);
+        keystore.AddCScript(admin_redeem);
+        // Room transactions are special transactions, valid from DIP0003Height
+        // (432 on regtest). Regtest coinbases pay 10 OMEGA and need 100
+        // confirmations; this also matures every coinbase the tests spend.
+        MineEmptyUntil(Params().GetConsensus().DIP0003Height + 10);
+    }
+
+    Coin_ NextCoinbase()
+    {
+        const CTransactionRef& tx = m_coinbase_txns.at(next_coinbase++);
+        return {COutPoint(tx->GetHash(), 0), tx->vout[0]};
+    }
+
+    void Sign(CMutableTransaction& mtx, const std::vector<Coin_>& inputs)
+    {
+        for (size_t i = 0; i < inputs.size(); ++i) {
+            BOOST_REQUIRE(SignSignature(keystore, inputs[i].txout.scriptPubKey, mtx, i, inputs[i].txout.nValue, SIGHASH_ALL));
+        }
+    }
+
+    /** Type 8 transaction funded from a mature coinbase, plus extra inputs (owner coin, admin output). */
+    CMutableTransaction RoomTx(const std::string& name, const CKey& payload_key, CAmount fee,
+                               const std::vector<Coin_>& extra = {}, uint32_t flags = SMSG_ROOM_MODERATED)
+    {
+        std::vector<Coin_> inputs(extra.begin(), extra.end());
+        CAmount in_value = 0;
+        for (const Coin_& c : inputs) in_value += c.txout.nValue;
+        do {
+            inputs.push_back(NextCoinbase());
+            in_value += inputs.back().txout.nValue;
+        } while (in_value <= fee + OWNER_COIN + NETWORK_FEE);
+        in_value = 0;
+        CMutableTransaction mtx;
+        mtx.nVersion = 3;
+        mtx.nType = TRANSACTION_SMSG_ROOM;
+        for (const Coin_& c : inputs) {
+            mtx.vin.emplace_back(c.outpoint);
+            in_value += c.txout.nValue;
+        }
+        mtx.vout.emplace_back(0, CScript() << OP_RETURN << std::vector<uint8_t>(name.begin(), name.end()));
+        if (fee) mtx.vout.emplace_back(fee, Params().RoomNames().budgetScript);
+        mtx.vout.emplace_back(OWNER_COIN, P2PKH(payload_key));
+        const CAmount change = in_value - fee - OWNER_COIN - NETWORK_FEE;
+        BOOST_REQUIRE(change > 0);
+        mtx.vout.emplace_back(change, coinbase_script);
+
+        CSmsgRoomTx payload;
+        payload.nFlags = flags;
+        payload.vchRoomPubKey = Pub(payload_key);
+        payload.nRetentionDays = 31;
+        SetTxPayload(mtx, payload);
+        Sign(mtx, inputs);
+        return mtx;
+    }
+
+    /** The owner coin a room transaction left for `key`. */
+    Coin_ OwnerCoin(const CMutableTransaction& mtx, const CKey& key)
+    {
+        const CScript script = P2PKH(key);
+        for (size_t i = 0; i < mtx.vout.size(); ++i) {
+            if (mtx.vout[i].scriptPubKey == script && mtx.vout[i].nValue == OWNER_COIN) {
+                return {COutPoint(mtx.GetHash(), i), mtx.vout[i]};
+            }
+        }
+        BOOST_FAIL("no owner coin");
+        return {};
+    }
+
+    /** A plain transaction paying 1 OMEGA to the admin script. */
+    CMutableTransaction FundAdmin()
+    {
+        const Coin_ in = NextCoinbase();
+        CMutableTransaction mtx;
+        mtx.vin.emplace_back(in.outpoint);
+        mtx.vout.emplace_back(COIN, Params().RoomNames().adminScript);
+        mtx.vout.emplace_back(in.txout.nValue - COIN - NETWORK_FEE, coinbase_script);
+        Sign(mtx, {in});
+        return mtx;
+    }
+
+    CBlock Mine(const std::vector<CMutableTransaction>& txs = {})
+    {
+        const int height_before = ::ChainActive().Height();
+        {
+            // Diagnose an invalid block before processing it.
+            const CBlock candidate = CreateBlock(txs, coinbase_script);
+            LOCK(cs_main);
+            CValidationState state;
+            BOOST_REQUIRE_MESSAGE(TestBlockValidity(state, *m_node.llmq_ctx->clhandler, *m_node.evodb, Params(), candidate,
+                                                    ::ChainActive().Tip(), false, true),
+                                  "invalid block: " << FormatStateMessage(state));
+        }
+        CBlock block = CreateAndProcessBlock(txs, coinbase_script);
+        BOOST_REQUIRE_EQUAL(::ChainActive().Height(), height_before + 1);
+        BOOST_REQUIRE(::ChainActive().Tip()->GetBlockHash() == block.GetHash());
+        return block;
+    }
+
+    void MineEmptyUntil(int height)
+    {
+        while (::ChainActive().Height() < height) Mine();
+    }
+
+    void InvalidateTip()
+    {
+        CValidationState state;
+        CBlockIndex* tip = WITH_LOCK(cs_main, return ::ChainActive().Tip());
+        BOOST_REQUIRE(InvalidateBlock(state, Params(), tip));
+        BOOST_REQUIRE(ActivateBestChain(state, Params()));
+        // The disconnected transactions went back to the mempool; the block
+        // template would count their fees in the coinbase, but CreateBlock
+        // drops them. Start the next block from an empty mempool.
+        m_node.mempool->clear();
+    }
+
+    static void Sync(SmsgNameIndex& index)
+    {
+        const int64_t start = GetTimeMillis();
+        while (!index.BlockUntilSyncedToCurrentChain()) {
+            BOOST_REQUIRE(start + 10000 > GetTimeMillis());
+            UninterruptibleSleep(std::chrono::milliseconds{50});
+        }
+        BOOST_REQUIRE(index.BlockUntilSyncedToCurrentChain());
+    }
+
+    static std::vector<uint8_t> Snapshot(const SmsgNameIndex& index)
+    {
+        roomnames::NameMap names;
+        std::map<uint256, RoomTxInfo> txs;
+        index.DumpState(names, txs);
+        CDataStream ss(SER_DISK, PROTOCOL_VERSION);
+        ss << names << txs;
+        return std::vector<uint8_t>(ss.begin(), ss.end());
+    }
+
+    static NameRecord Name(const SmsgNameIndex& index, const std::string& name)
+    {
+        int h = -1;
+        const std::optional<NameRecord> rec = index.FindName(name, h);
+        BOOST_REQUIRE_MESSAGE(rec, "no record for " << name);
+        return *rec;
+    }
+
+    /** Build a fresh index from scratch at the same path and return its snapshot. */
+    static std::vector<uint8_t> FreshSnapshot()
+    {
+        SmsgNameIndex fresh(1 << 20, false, true);
+        fresh.Start();
+        Sync(fresh);
+        const std::vector<uint8_t> snap = Snapshot(fresh);
+        BOOST_CHECK(!fresh.IsFailed());
+        fresh.Stop();
+        SyncWithValidationInterfaceQueue();
+        return snap;
+    }
+};
+
+} // namespace
+
+BOOST_FIXTURE_TEST_SUITE(smsgnameindex_tests, NameIndexSetup)
+
+BOOST_AUTO_TEST_CASE(regtest_params_match_documented_keys)
+{
+    const roomnames::Params& p = Params().RoomNames();
+    BOOST_CHECK_EQUAL(p.nRoomNamesHeight, 1);
+    BOOST_CHECK(p.budgetScript == P2PKH(KeyFromLabel("omega regtest room names budget")));
+    BOOST_CHECK(p.adminScript == GetScriptForDestination(ScriptHash(admin_redeem)));
+    BOOST_CHECK_EQUAL(p.nLease, 200);
+    BOOST_CHECK_EQUAL(p.nRenewWindow, 20);
+    BOOST_CHECK_EQUAL(p.nGrace, 20);
+    BOOST_CHECK_EQUAL(SmsgNameIndex::StartHeight(), 1);
+}
+
+BOOST_AUTO_TEST_CASE(mainnet_and_testnet_names_stay_inactive_with_placeholders)
+{
+    for (const std::string& chain : {CBaseChainParams::MAIN, CBaseChainParams::TESTNET}) {
+        BOOST_TEST_MESSAGE(chain);
+        const auto params = CreateChainParams(chain);
+        const roomnames::Params& p = params->RoomNames();
+        // Review decision: never set nRoomNamesHeight while a script is a placeholder.
+        if (p.budgetScript.empty() || p.adminScript.empty()) {
+            BOOST_CHECK_EQUAL(p.nRoomNamesHeight, roomnames::NOT_ACTIVE);
+        }
+        std::string error;
+        BOOST_CHECK(roomnames::CheckNetworkParams(p, false, error));
+        BOOST_CHECK_EQUAL(p.nRoomNameFee, FEE);
+        BOOST_CHECK_EQUAL(p.nLease, 525600);
+        BOOST_CHECK_EQUAL(p.nRenewWindow, 43200);
+        BOOST_CHECK_EQUAL(p.nGrace, 43200);
+    }
+    BOOST_CHECK_EQUAL(CreateChainParams(CBaseChainParams::MAIN)->SmsgRoomIndexFloor(), 3508843);
+
+    // The start-up check refuses an activation height with placeholder scripts.
+    roomnames::Params p = CreateChainParams(CBaseChainParams::MAIN)->RoomNames();
+    p.nRoomNamesHeight = 3600000;
+    std::string error;
+    BOOST_CHECK(!roomnames::CheckNetworkParams(p, false, error));
+    BOOST_CHECK(!error.empty());
+    BOOST_CHECK(roomnames::CheckNetworkParams(p, true, error)); // regtest is exempt
+    p.budgetScript = Params().RoomNames().budgetScript;
+    BOOST_CHECK(!roomnames::CheckNetworkParams(p, false, error)); // admin still a placeholder
+    p.adminScript = Params().RoomNames().adminScript;
+    BOOST_CHECK(roomnames::CheckNetworkParams(p, false, error));
+}
+
+BOOST_AUTO_TEST_CASE(initial_sync_and_live_blocks)
+{
+    const CMutableTransaction london = RoomTx("London", alice, FEE);
+    const CMutableTransaction paris = RoomTx("Paris", bob, FEE);
+    const CMutableTransaction plain = RoomTx("caf\xc3\xa9", carol, FEE); // ineligible: plain room
+    Mine({london, paris, plain});
+    const int h1 = ::ChainActive().Height();
+
+    SmsgNameIndex index(1 << 20, false, true);
+    index.Start();
+    Sync(index); // initial sync path (ThreadSync)
+
+    NameRecord rec = Name(index, "london");
+    BOOST_CHECK(rec.owner_pubkey == Pub(alice));
+    BOOST_CHECK(rec.room_txid == london.GetHash());
+    BOOST_CHECK_EQUAL(rec.display, "London");
+    BOOST_CHECK_EQUAL(rec.reg_height, h1);
+    BOOST_CHECK_EQUAL(rec.expiry, h1 + 200);
+    BOOST_CHECK(Name(index, "paris").owner_pubkey == Pub(bob));
+
+    std::optional<RoomTxInfo> info = index.FindRoomTx(plain.GetHash());
+    BOOST_REQUIRE(info);
+    BOOST_CHECK(info->has_raw_name);
+    BOOST_CHECK_EQUAL(info->raw_name, "caf\xc3\xa9");
+    BOOST_CHECK(info->normalised.empty());
+    BOOST_CHECK_EQUAL(info->kind, uint8_t(RoomTxKind::ROOM));
+
+    // Live blocks (BlockConnected path): a duplicate, then a transfer.
+    const CMutableTransaction dup = RoomTx("LONDON", carol, FEE);
+    const CMutableTransaction transfer = RoomTx("London", bob, 0, {OwnerCoin(london, alice)});
+    Mine({dup, transfer});
+    BOOST_CHECK(index.BlockUntilSyncedToCurrentChain());
+
+    rec = Name(index, "london");
+    BOOST_CHECK(rec.owner_pubkey == Pub(bob));
+    BOOST_CHECK(rec.room_txid == london.GetHash());
+    info = index.FindRoomTx(dup.GetHash());
+    BOOST_REQUIRE(info);
+    BOOST_CHECK_EQUAL(info->kind, uint8_t(RoomTxKind::ROOM));
+    BOOST_CHECK_EQUAL(info->normalised, "london");
+    info = index.FindRoomTx(transfer.GetHash());
+    BOOST_REQUIRE(info);
+    BOOST_CHECK_EQUAL(info->kind, uint8_t(RoomTxKind::UPDATE));
+    BOOST_CHECK_EQUAL(index.AppliedHeight(), ::ChainActive().Height());
+    BOOST_CHECK(!index.IsFailed());
+
+    index.Stop();
+    SyncWithValidationInterfaceQueue();
+}
+
+BOOST_AUTO_TEST_CASE(admin_override_spent_from_undo_data)
+{
+    const CMutableTransaction fund = FundAdmin();
+    const CMutableTransaction london = RoomTx("London", alice, FEE);
+    Mine({fund, london});
+
+    SmsgNameIndex index(1 << 20, false, true);
+    index.Start();
+    Sync(index);
+
+    const Coin_ admin_coin{COutPoint(fund.GetHash(), 0), fund.vout[0]};
+    const CMutableTransaction override_tx = RoomTx("london", carol, 0, {admin_coin});
+    Mine({override_tx});
+    BOOST_CHECK(index.BlockUntilSyncedToCurrentChain());
+
+    const NameRecord rec = Name(index, "london");
+    BOOST_CHECK(rec.owner_pubkey == Pub(carol));
+    BOOST_CHECK(rec.room_txid == override_tx.GetHash());
+    BOOST_CHECK_EQUAL(rec.reg_height, ::ChainActive().Height());
+    const std::optional<RoomTxInfo> info = index.FindRoomTx(override_tx.GetHash());
+    BOOST_REQUIRE(info);
+    BOOST_CHECK_EQUAL(info->kind, uint8_t(RoomTxKind::ADMIN));
+
+    index.Stop();
+    SyncWithValidationInterfaceQueue();
+}
+
+BOOST_AUTO_TEST_CASE(reorg_rewinds_byte_for_byte)
+{
+    const CMutableTransaction fund = FundAdmin();
+    const CMutableTransaction london = RoomTx("London", alice, FEE);
+    const CMutableTransaction paris = RoomTx("Paris", bob, FEE);
+    Mine({fund, london, paris});
+
+    auto index_ptr = std::make_unique<SmsgNameIndex>(1 << 20, false, true);
+    SmsgNameIndex& index = *index_ptr;
+    index.Start();
+    Sync(index);
+    const std::vector<uint8_t> before = Snapshot(index);
+
+    // One block touching every kind: transfer, flags, admin override, new
+    // registration, duplicate.
+    const Coin_ admin_coin{COutPoint(fund.GetHash(), 0), fund.vout[0]};
+    Mine({RoomTx("London", carol, 0, {OwnerCoin(london, alice)}, SMSG_ROOM_OPEN | SMSG_ROOM_MODERATED),
+          RoomTx("Paris", carol, 0, {admin_coin}),
+          RoomTx("Berlin", bob, FEE),
+          RoomTx("berlin", alice, FEE)});
+    BOOST_CHECK(index.BlockUntilSyncedToCurrentChain());
+    const std::vector<uint8_t> after = Snapshot(index);
+    BOOST_CHECK(after != before);
+
+    // Disconnect it; the rewind runs when the next block connects.
+    InvalidateTip();
+    Mine();
+    BOOST_CHECK(index.BlockUntilSyncedToCurrentChain());
+    BOOST_CHECK(Snapshot(index) == before);
+    BOOST_CHECK(!index.IsFailed());
+    BOOST_CHECK_EQUAL(index.AppliedHeight(), ::ChainActive().Height());
+
+    index.Stop();
+    SyncWithValidationInterfaceQueue();
+    index_ptr.reset(); // close the database before rebuilding at the same path
+    // A fresh build of the same chain agrees byte for byte.
+    BOOST_CHECK(FreshSnapshot() == before);
+}
+
+BOOST_AUTO_TEST_CASE(reorg_across_registration_and_renewal)
+{
+    const CMutableTransaction london = RoomTx("London", alice, FEE);
+    Mine({london});
+    const int reg = ::ChainActive().Height();
+    const int expiry = reg + 200;
+    MineEmptyUntil(expiry - 20 - 1); // next block is the first of the renewal window
+
+    SmsgNameIndex index(1 << 20, false, true);
+    index.Start();
+    Sync(index);
+    const std::vector<uint8_t> before = Snapshot(index);
+
+    Mine({RoomTx("London", alice, FEE, {OwnerCoin(london, alice)}), RoomTx("Rome", bob, FEE)});
+    BOOST_CHECK(index.BlockUntilSyncedToCurrentChain());
+    BOOST_CHECK_EQUAL(Name(index, "london").expiry, expiry + 200);
+
+    InvalidateTip();
+    Mine();
+    BOOST_CHECK(index.BlockUntilSyncedToCurrentChain());
+    BOOST_CHECK(Snapshot(index) == before);
+    BOOST_CHECK_EQUAL(Name(index, "london").expiry, expiry);
+    int h = -1;
+    BOOST_CHECK(!index.FindName("rome", h));
+
+    index.Stop();
+    SyncWithValidationInterfaceQueue();
+}
+
+BOOST_AUTO_TEST_CASE(restart_replays_uncommitted_blocks_once)
+{
+    const CMutableTransaction london = RoomTx("London", alice, FEE);
+    Mine({london});
+    const int expiry = ::ChainActive().Height() + 200;
+    MineEmptyUntil(expiry - 20 - 1);
+
+    {
+        SmsgNameIndex index(1 << 20, false, true);
+        index.Start();
+        Sync(index);
+        ::ChainstateActive().ForceFlushStateToDisk(); // commits the index state
+        SyncWithValidationInterfaceQueue();
+
+        // The renewal is applied in memory only, then the index goes away
+        // without committing, as in a crash.
+        Mine({RoomTx("London", alice, FEE, {OwnerCoin(london, alice)})});
+        BOOST_CHECK(index.BlockUntilSyncedToCurrentChain());
+        BOOST_CHECK_EQUAL(Name(index, "london").expiry, expiry + 200);
+        index.Stop();
+        SyncWithValidationInterfaceQueue();
+    }
+
+    std::vector<uint8_t> resumed;
+    {
+        SmsgNameIndex index(1 << 20, false, false);
+        index.Start();
+        Sync(index);
+        // Renewed once, not twice.
+        BOOST_CHECK_EQUAL(Name(index, "london").expiry, expiry + 200);
+        BOOST_CHECK(!index.IsFailed());
+        resumed = Snapshot(index);
+        index.Stop();
+        SyncWithValidationInterfaceQueue();
+    }
+    BOOST_CHECK(FreshSnapshot() == resumed);
+}
+
+BOOST_AUTO_TEST_CASE(restart_on_stale_branch_rewinds_with_undo)
+{
+    Mine({RoomTx("London", alice, FEE)});
+
+    {
+        SmsgNameIndex index(1 << 20, false, true);
+        index.Start();
+        Sync(index);
+        Mine({RoomTx("Berlin", alice, FEE)});
+        BOOST_CHECK(index.BlockUntilSyncedToCurrentChain());
+        ::ChainstateActive().ForceFlushStateToDisk(); // Berlin(alice) is committed
+        SyncWithValidationInterfaceQueue();
+        index.Stop();
+        SyncWithValidationInterfaceQueue();
+    }
+
+    // While the index is down, the Berlin block is replaced.
+    InvalidateTip();
+    Mine({RoomTx("Berlin", bob, FEE)});
+
+    std::vector<uint8_t> resumed;
+    {
+        SmsgNameIndex index(1 << 20, false, false);
+        index.Start();
+        Sync(index);
+        BOOST_CHECK(!index.IsFailed());
+        BOOST_CHECK(Name(index, "berlin").owner_pubkey == Pub(bob));
+        resumed = Snapshot(index);
+        index.Stop();
+        SyncWithValidationInterfaceQueue();
+    }
+    BOOST_CHECK(FreshSnapshot() == resumed);
+}
+
+BOOST_AUTO_TEST_CASE(failure_disables_index_not_node)
+{
+    Mine({RoomTx("London", alice, FEE)});
+    {
+        SmsgNameIndex index(1 << 20, false, true);
+        index.Start();
+        Sync(index);
+
+        index.InjectFailureForTesting();
+        Mine({RoomTx("Paris", bob, FEE)});
+        BOOST_CHECK(index.BlockUntilSyncedToCurrentChain());
+        std::string reason;
+        BOOST_CHECK(index.IsFailed(&reason));
+        BOOST_CHECK(reason.find("injected failure") != std::string::npos);
+        int h = -1;
+        BOOST_CHECK(!index.FindName("london", h));
+
+        // The node carries on.
+        const int height = ::ChainActive().Height();
+        Mine();
+        BOOST_CHECK_EQUAL(::ChainActive().Height(), height + 1);
+        BOOST_CHECK(!ShutdownRequested());
+        ::ChainstateActive().ForceFlushStateToDisk();
+        SyncWithValidationInterfaceQueue();
+        index.Stop();
+        SyncWithValidationInterfaceQueue();
+    }
+
+    // Next start: the failure marker makes it rebuild from scratch.
+    std::vector<uint8_t> rebuilt;
+    {
+        SmsgNameIndex index(1 << 20, false, false);
+        index.Start();
+        Sync(index);
+        BOOST_CHECK(!index.IsFailed());
+        BOOST_CHECK(Name(index, "paris").owner_pubkey == Pub(bob));
+        rebuilt = Snapshot(index);
+        index.Stop();
+        SyncWithValidationInterfaceQueue();
+    }
+    BOOST_CHECK(FreshSnapshot() == rebuilt);
+}
+
+BOOST_AUTO_TEST_SUITE_END()

@@ -11,6 +11,7 @@
 #include <llmq/params.h>
 #include <primitives/block.h>
 #include <protocol.h>
+#include <smsg/roomnames.h>
 
 #include <memory>
 #include <vector>
@@ -77,6 +78,10 @@ public:
     /** If this chain is exclusively used for testing */
     bool IsTestChain() const { return m_is_test_chain; }
     uint64_t PruneAfterHeight() const { return nPruneAfterHeight; }
+    /** Room name index rules (doc/ROOM_NAMES_SPEC.md §1). Not consensus. */
+    const roomnames::Params& RoomNames() const { return m_room_names; }
+    /** First height the room and name indexes need blocks from (prune floor). */
+    int SmsgRoomIndexFloor() const { return m_smsg_room_index_floor; }
     /** Minimum free space (in GB) needed for data directory */
     uint64_t AssumedBlockchainSize() const { return m_assumed_blockchain_size; }
     /** Minimum free space (in GB) needed for data directory when pruned; Does not include prune target*/
@@ -134,6 +139,8 @@ protected:
     CMessageHeader::MessageStartChars pchMessageStart;
     uint16_t nDefaultPort;
     uint64_t nPruneAfterHeight;
+    roomnames::Params m_room_names;
+    int m_smsg_room_index_floor{0};
     uint64_t m_assumed_blockchain_size;
     uint64_t m_assumed_chain_state_size;
     std::vector<std::string> vSeeds;

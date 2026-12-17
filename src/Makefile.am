@@ -197,6 +197,7 @@ BITCOIN_CORE_H = \
   index/base.h \
   index/blockfilterindex.h \
   index/disktxpos.h \
+  index/smsgnameindex.h \
   index/smsgroomindex.h \
   index/txindex.h \
   indirectmap.h \
@@ -300,6 +301,7 @@ BITCOIN_CORE_H = \
   smsg/smessage.h \
   smsg/rpcsmessage.h \
   smsg/securemessage.h \
+  smsg/roomnames.h \
   sync.h \
   threadsafety.h \
   threadinterrupt.h \
@@ -410,6 +412,7 @@ libbitcoin_server_a_SOURCES = \
   httpserver.cpp \
   index/base.cpp \
   index/blockfilterindex.cpp \
+  index/smsgnameindex.cpp \
   index/smsgroomindex.cpp \
   index/txindex.cpp \
   interfaces/chain.cpp \
@@ -473,6 +476,7 @@ libbitcoin_server_a_SOURCES = \
   rpc/server.cpp \
   script/sigcache.cpp \
   shutdown.cpp \
+  smsg/roomnames.cpp \
   spork.cpp \
   killswitch.cpp \
   statsd_client.cpp \

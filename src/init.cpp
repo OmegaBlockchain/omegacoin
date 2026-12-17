@@ -28,6 +28,7 @@
 #include <httprpc.h>
 #include <interfaces/chain.h>
 #include <index/blockfilterindex.h>
+#include <index/smsgnameindex.h>
 #include <index/smsgroomindex.h>
 #include <index/txindex.h>
 #include <interfaces/node.h>
@@ -271,6 +272,31 @@ bool StartTxIndexWithRecovery(const ArgsManager& args, size_t cache_size, bool f
     }
 }
 
+/**
+ * Start the room name index. It never stops the node: if the database cannot
+ * be opened it is wiped and rebuilt once, otherwise the index stays off.
+ */
+static void StartSmsgNameIndex(bool f_reindex, bilingual_str& warning)
+{
+    const size_t cache_size = 1 << 20;
+    for (const bool wipe : {f_reindex, true}) {
+        try {
+            auto index = std::make_unique<SmsgNameIndex>(cache_size, false, wipe);
+            index->Start();
+            g_smsgnameindex = std::move(index);
+            if (wipe && !f_reindex) {
+                warning = Untranslated("SMSG name index could not be opened; Omega Core wiped it and is rebuilding it.");
+            }
+            return;
+        } catch (const std::exception& e) {
+            LogPrintf("%s: smsg name index startup failed (wipe=%d): %s\n", __func__, wipe, e.what());
+            g_smsgnameindex.reset();
+            if (wipe) break;
+        }
+    }
+    warning = Untranslated("SMSG name index could not be started; room names are unavailable on this node.");
+}
+
 bool StartSmsgRoomIndexWithRecovery(bool f_reindex, bilingual_str& warning)
 {
     const size_t cache_size = 1 << 20;
@@ -415,6 +441,9 @@ void Interrupt(NodeContext& node)
     if (g_smsgroomindex) {
         g_smsgroomindex->Interrupt();
     }
+    if (g_smsgnameindex) {
+        g_smsgnameindex->Interrupt();
+    }
     ForEachBlockFilterIndex([](BlockFilterIndex& index) { index.Interrupt(); });
 }
 
@@ -541,6 +570,10 @@ void PrepareShutdown(NodeContext& node)
     if (g_smsgroomindex) {
         g_smsgroomindex->Stop();
         g_smsgroomindex.reset();
+    }
+    if (g_smsgnameindex) {
+        g_smsgnameindex->Stop();
+        g_smsgnameindex.reset();
     }
     ForEachBlockFilterIndex([](BlockFilterIndex& index) { index.Stop(); });
     DestroyAllBlockFilterIndexes();
@@ -1489,6 +1522,14 @@ bool AppInitBasicSetup(const ArgsManager& args)
 bool AppInitParameterInteraction(const ArgsManager& args)
 {
     const CChainParams& chainparams = Params();
+
+    // Room names fail closed: never activate with placeholder scripts.
+    {
+        std::string error;
+        if (!roomnames::CheckNetworkParams(chainparams.RoomNames(), chainparams.NetworkIDString() == CBaseChainParams::REGTEST, error)) {
+            return InitError(Untranslated(error));
+        }
+    }
     // ********************************************************* Step 2: parameter interactions
 
     // also see: InitParameterInteraction()
@@ -2607,6 +2648,14 @@ bool AppInitMain(const CoreContext& context, NodeContext& node, interfaces::Bloc
         StartSmsgRoomIndexWithRecovery(fReindex, smsgroomindex_warning);
         if (!smsgroomindex_warning.empty()) {
             InitWarning(smsgroomindex_warning);
+        }
+    }
+
+    {
+        bilingual_str smsgnameindex_warning;
+        StartSmsgNameIndex(fReindex, smsgnameindex_warning);
+        if (!smsgnameindex_warning.empty()) {
+            InitWarning(smsgnameindex_warning);
         }
     }
 

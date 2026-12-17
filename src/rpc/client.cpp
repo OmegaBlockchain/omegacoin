@@ -217,6 +217,7 @@ static const CRPCConvertParam vRPCConvertParams[] =
     { "smsgcreateroom", 1, "flags"},
     { "smsgcreateroom", 2, "retention_days"},
     { "smsglistrooms", 0, "flags_filter"},
+    { "smsglistrooms", 1, "include_updates"},
     { "smsgsend", 3, "paid_msg"},
     { "smsgsend", 4, "days_retention"},
     { "smsgsend", 5, "testfee"},

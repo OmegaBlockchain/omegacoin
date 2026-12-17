@@ -15,12 +15,30 @@
 #include <util/ranges.h>
 #include <util/system.h>
 #include <util/underlying.h>
+#include <util/strencodings.h>
+#include <pubkey.h>
+#include <script/standard.h>
 #include <version.h>
 #include <versionbitsinfo.h>
 
 #include <arith_uint256.h>
 
 #include <assert.h>
+
+/** Room name parameters shared by every network except the per-network fields. */
+static roomnames::Params RoomNameParams(int names_height, const CScript& budget, const CScript& admin,
+                                        int lease, int renew_window, int grace)
+{
+    roomnames::Params p;
+    p.nRoomNamesHeight = names_height;
+    p.nRoomNameFee = 10 * COIN;
+    p.budgetScript = budget;
+    p.adminScript = admin;
+    p.nLease = lease;
+    p.nRenewWindow = renew_window;
+    p.nGrace = grace;
+    return p;
+}
 
 static CBlock CreateGenesisBlock(const char* pszTimestamp, const CScript& genesisOutputScript, uint32_t nTime, uint32_t nNonce, uint32_t nBits, int32_t nVersion, const CAmount& genesisReward)
 {
@@ -169,6 +187,12 @@ public:
         consensus.nSchnorrHeight = 3200000;
         consensus.nLargeElementsHeight = 3200000;
         consensus.nSmsgRoomHeight = 3200000;
+        // Room names (doc/ROOM_NAMES_SPEC.md §1). Index rules, not consensus.
+        // TODO(Rob): nRoomNamesHeight = 3600000 (OD-01), in the same commit as the
+        // real budget and admin scripts (OD-02). Until then names stay inactive.
+        m_room_names = RoomNameParams(roomnames::NOT_ACTIVE, CScript(), CScript(), 525600, 43200, 43200);
+        // First room ("TEST ROOM", txid 40e9e46f...fefd1f): the indexes need blocks from here.
+        m_smsg_room_index_floor = 3508843;
         consensus.nConfidentialSmsgHeight = 3144000;
         consensus.nHPMasternodeHeight = 3200000;
         // One-time phantom-masternode purge. PROVISIONAL height — must be set with
@@ -457,6 +481,10 @@ public:
         // started, so items over 520 bytes were never valid on testnet (owner decision 2026-12-01).
         consensus.nLargeElementsEndHeight = consensus.nLargeElementsHeight;
         consensus.nSmsgRoomHeight = 100;
+        // Room names. TODO(Rob): activate about 1440 blocks above the testnet tip, with
+        // throwaway 2-of-3 test scripts for budget and admin.
+        m_room_names = RoomNameParams(roomnames::NOT_ACTIVE, CScript(), CScript(), 525600, 43200, 43200);
+        m_smsg_room_index_floor = consensus.nSmsgRoomHeight;
         consensus.nConfidentialSmsgHeight = 100;
         consensus.nHPMasternodeHeight = 100;
         consensus.nPhantomPurgeHeight = 0; // phantom exclusion list is mainnet-only; disabled here
@@ -644,6 +672,9 @@ public:
         consensus.nSchnorrHeight = 1;
         consensus.nLargeElementsHeight = 1;
         consensus.nSmsgRoomHeight = 1;
+        // Room names: not active on devnets.
+        m_room_names = RoomNameParams(roomnames::NOT_ACTIVE, CScript(), CScript(), 525600, 43200, 43200);
+        m_smsg_room_index_floor = consensus.nSmsgRoomHeight;
         consensus.nConfidentialSmsgHeight = 1;
         consensus.nHPMasternodeHeight = 1;
         consensus.nPhantomPurgeHeight = 0; // phantom exclusion list is mainnet-only; disabled here
@@ -944,6 +975,20 @@ public:
         consensus.nSchnorrHeight = 1;
         consensus.nLargeElementsHeight = 1;
         consensus.nSmsgRoomHeight = 1;
+        // Room names with short leases for tests. Regtest-only test keys, public by
+        // design: private key = SHA256("omega regtest room names <label>").
+        {
+            const CPubKey budget_key(ParseHex("03baca644aa1ad6b40c5016d13a61d4bc5b0fd5736cbab8b1ca6d92a0d909cab94")); // budget
+            std::vector<CPubKey> admin_keys{
+                CPubKey(ParseHex("02a2bd23ef013576589e1f64c1541aeeabf7407e5783f2b26c50a3ad3bde83de3a")), // admin 1
+                CPubKey(ParseHex("02ec06f376fda72a7479231624de247c7db43c22e16b30814014b5f0c3af2b5287")), // admin 2
+                CPubKey(ParseHex("03a4a00cce3f74dd6a69f6fb760a5241b554861698893c417cf0177b4dfdcb5ca1")), // admin 3
+            };
+            const CScript budget = GetScriptForDestination(PKHash(budget_key));
+            const CScript admin = GetScriptForDestination(ScriptHash(GetScriptForMultisig(2, admin_keys)));
+            m_room_names = RoomNameParams(1, budget, admin, 200, 20, 20);
+        }
+        m_smsg_room_index_floor = consensus.nSmsgRoomHeight;
         consensus.nConfidentialSmsgHeight = 1;
         consensus.nHPMasternodeHeight = 1;
         consensus.nPhantomPurgeHeight = 0; // phantom exclusion list is mainnet-only; disabled here

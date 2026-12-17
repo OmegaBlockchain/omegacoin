@@ -1,0 +1,203 @@
+Task: Room names in omegacoin (phase 1 of RoomService)
+======================================================
+
+Target: omegacoin (Dash 19.x base with Particl SMSG). Run Claude Code from
+the repository root. Put this file and `ROOM_NAMES_SPEC.md` in `doc/`.
+
+The spec is the source of truth. If this task and the spec disagree, stop
+and ask.
+
+
+1. Working rules (from Rob)
+---------------------------
+
+* State your assumptions before implementing anything non-trivial. Never
+  guess a missing requirement: name the issue, ask one precise question and
+  wait.
+* Push back on flawed approaches. Explain the concrete risk and propose an
+  alternative.
+* Prefer the simplest correct solution. No speculative abstractions.
+* Touch only the scope below. No opportunistic refactors, clean-ups or
+  deletions without approval.
+* Non-trivial logic: write the tests first. Algorithms: naive correct
+  version first, then optimise if measurements say so.
+* Comments and messages in British English.
+* After each step, report: what changed and why, what you left untouched on
+  purpose, risks and uncertainties. Quantify where you can.
+
+
+2. Goal
+-------
+
+Implement name ownership (spec §2–§6, §9.1) as an **index rule** on top of
+the existing `TRANSACTION_SMSG_ROOM`, plus the RPCs RoomService and the app
+need. No consensus change, no hard fork.
+
+
+3. Code facts (checked at `dcbd2dd`; re-check before you rely on them)
+----------------------------------------------------------------------
+
+| Fact | Where |
+|------|-------|
+| Payload `CSmsgRoomTx {nVersion, nFlags, vchRoomPubKey (33), nRetentionDays (1–31), nMaxMembers}`; flags `SMSG_ROOM_OPEN = 1`, `SMSG_ROOM_MODERATED = 2` | `src/evo/smsgroomtx.h` |
+| Validity: version, pubkey, retention, flags only. **No name check**, no fee rule | `src/evo/smsgroomtx.cpp` `CheckSmsgRoomTx` |
+| Activation `nSmsgRoomHeight` (mainnet 3 200 000) | `src/evo/specialtxman.cpp`, `src/chainparams.cpp` |
+| Name stored only in the OP_RETURN (≤ 64 bytes; RPC rejects control chars and `< > & " ' %`) | `src/smsg/rpcsmessage.cpp` `smsgcreateroom` (~line 2850) |
+| `smsgcreateroom` generates the room key, imports it into the **wallet** (label `room:<name>`), and auto-subscribes the topic `omega.room.<txid[0:12]>` | same; `CSMSG::ImportPrivkey` in `src/smsg/smessage.cpp` |
+| Room index: `SmsgRoomIndex : BaseIndex`, key `('R', txid)`, entry has no name; `Rewind` erases on disconnect | `src/index/smsgroomindex.{h,cpp}`; started in `src/init.cpp` (~line 279) |
+| Block undo data: `UndoReadFromDisk(CBlockUndo&, const CBlockIndex*)` | `src/validation.h` |
+| Relay policy: one OP_RETURN per transaction, data ≤ 83 bytes; value on an OP_RETURN output is allowed | `src/policy/policy.cpp`, `src/script/standard.h` |
+| Mempool chains: 25 ancestors / 25 descendants; wallet spends unconfirmed change by default | `src/validation.h`, `src/wallet/wallet.h` |
+| `lockunspent` has no persistent option: locks are lost on restart | `src/wallet/rpcwallet.cpp` |
+| Kill-switch bit `MEMPOOL_SMSG_ROOM` can block room transactions | `src/validation.cpp` (~line 509), `doc/killswitch.md` |
+| Functional tests exist for SMSG | `test/functional/feature_killswitch_smsg*.py`, `rpc_smsg_bucketread.py` |
+
+
+4. Scope
+--------
+
+### In scope
+
+| ID | Item |
+|----|------|
+| RD-01 | Parameters of spec §1 in chainparams (mainnet and testnet values as placeholders, clearly marked `TODO(Rob)`; regtest values usable for tests). |
+| RD-02 | A pure rules module, for example `src/smsg/roomnames.{h,cpp}`: normalisation, eligibility, classification of a type 8 transaction as R, U, A or plain, and the state machine of spec §3–§6. No I/O, no globals, so it can be unit-tested with synthetic events. |
+| RD-03 | Index integration: name records keyed by normalised name, plus per-block undo records so `Rewind` restores the previous state exactly. Extend `SmsgRoomIndex` or add a sibling index; say which and why before coding. A DB version bump that forces this index to rebuild is acceptable. |
+| RD-04 | Owner-input and admin-input checks read the **spent outputs from block undo data**. Never trust a `scriptSig` push (spec §4). |
+| RD-05 | Decode the OP_RETURN name in the index, so `smsglistrooms` / `smsggetroominfo` can add `name`, `kind` (`room`, `update`, `admin`) and `owns_name`. Additive fields only. By default, `smsglistrooms` hides `kind = update`; a new optional argument includes them. |
+| RD-06 | New RPCs (§5). |
+| RD-07 | Unit tests and a functional test `test/functional/feature_room_names.py` (§6). |
+| RD-08 | Documentation: `doc/rpc_commands.md`, release notes, and help text. |
+
+### Out of scope (do not touch)
+
+* `CheckSmsgRoomTx`, the payload format, and any consensus or validation
+  code.
+* `smsgcreateroom` behaviour. It keeps working exactly as it does now.
+* Gateway, app, banned list, reserved lists, rekey messages: other tasks.
+
+
+5. RPCs
+-------
+
+| RPC | Behaviour |
+|-----|-----------|
+| `smsgregistername "name" ( flags retention_days "owner_pubkey" subscribe )` | Refuses ineligible names, and names not free at the tip or already in the mempool. Builds a type 8 transaction with the OP_RETURN name, an output of `nRoomNameFee` to `budgetScript`, and an owner coin (0.001 OMEGA, overridable) to P2PKH(owner), then funds and broadcasts it. Without `owner_pubkey`, it generates the key, imports it into the wallet (label `roomowner:<name>`) and locks the owner coin. `subscribe` defaults to **false**, unlike `smsgcreateroom`. Returns `txid, name, normalised, topic, owner_pubkey, owner_address, fee, projected expiry`. |
+| `smsgupdatename "name" {"renew":bool, "flags":n, "retention_days":n, "new_owner_pubkey":"hex"}` | Requires the owner key in the wallet. Spends the owner coin with coin control, adds the fee output only if `renew` and inside the window or grace (otherwise it errors), and leaves a new owner coin for the resulting owner. |
+| `smsgnameinfo "name"` | State (`free`, `owned`, `grace`), display name, normalised, `room_txid`, topic, owner pubkey and address, flags, retention, registration height, expiry, renew-window start, grace end, blocks remaining. |
+| `smsglistnames ( {"owner_pubkey":..., "state":..., "expiring_within":n, "start":n, "count":n} )` | Paged list for RS and gateways. |
+| `smsgadminname "name" "owner_pubkey" ( flags retention_days )` | Builds an **unsigned** admin override spending an `adminScript` output, for offline 2-of-3 signing. Use PSBT if Dash PSBT carries `vExtraPayload` for special transactions. Verify that first; if it does not, return raw hex for `signrawtransactionwithkey` on each signer, and report which path you chose. |
+
+Owner coins must not be spent by ordinary sends. Because `lockunspent` is not
+persistent here, propose one of these and wait for approval: (a) RS re-locks
+owner coins at start-up, or (b) the wallet skips outputs to addresses
+labelled `roomowner:` during automatic coin selection.
+
+
+6. Tests first
+--------------
+
+Unit (`src/test/room_names_tests.cpp`):
+
+* Normalisation and eligibility, including non-ASCII, `#`, case, `-` and `_`,
+  64-character boundary, collapsed spaces.
+* State machine with synthetic events: register; second registration in the
+  same block (block order wins); renew at `E − W − 1` (rejected) and `E − W`
+  (accepted); renew in grace (expiry counts from the old `E`); registration by
+  another key in grace (fails); free at `E + G`, then re-registration;
+  transfer; flags change; admin override in each state.
+* Owner proof: a P2SH spend that pushes the owner pubkey must **not** count.
+* Rewind: connect then disconnect blocks in every state; the stored records
+  must equal the earlier snapshot byte for byte.
+
+Functional (`feature_room_names.py`, regtest with 200 / 20 / 20 block
+parameters):
+
+* Register, check `smsgnameinfo`, duplicate registration shows a suffixed
+  room, renew in window, lapse, re-register by a second node, transfer to a
+  second node's key, admin override signed by 2 of 3 test keys.
+* Reorg across a registration and a renewal; both nodes agree afterwards.
+* 100 registrations in one batch from one wallet: report how it behaves
+  against the 25-transaction mempool chain limit, with and without coins
+  pre-split.
+
+
+7. Step plan (stop for review after each step)
+----------------------------------------------
+
+1. Read the spec and the files in §3. Post your assumptions and questions.
+   Wait.
+2. Write the unit tests for RD-02 (they fail). Wait.
+3. Implement RD-02 until the tests pass.
+4. Index integration (RD-03, RD-04, RD-05) with rewind tests.
+5. RPCs (RD-06) and the functional test.
+6. Performance report: name lookup cost, per-block indexing cost with 100
+   room transactions in a block, index size per 10 000 names, and rebuild
+   time from `nSmsgRoomHeight`.
+7. Documentation (RD-08) and a final summary.
+
+
+8. Acceptance criteria
+----------------------
+
+* No new test failures; the five known failures below stay documented;
+  consensus code unchanged (show the diff).
+* Unit and functional tests in §6 pass.
+* Two nodes that see the same chain return identical `smsgnameinfo` for
+  every name, including after a reorg.
+* `smsgcreateroom` output and behaviour unchanged.
+* Lookup by name does not scan; it is a key lookup.
+
+
+9. Known unit test failures (before this task, 17 December 2026)
+-----------------------------------------------------------------
+
+Present at `dcbd2dd`, unrelated to room names. Not fixed here; they become a
+separate task after step 7, in this order.
+
+| Test | Cause |
+|------|-------|
+| `bloom_tests` | Test keys use Dash's private key format (prefix 204); Omega uses 125. The invalid key aborts the test, its fixture never cleans up, and about 500 later fixtures abort on a duplicate `AddArg`. |
+| `descriptor_tests/descriptor_test` | Same cause: Dash private key format in the test vectors. |
+| `block_reward_reallocation_tests` | Expects Dash block rewards; needs Omega's real rewards. |
+| `denialofservice_tests/DoS_mapOrphans` | Assumes transactions of about 200 bytes when testing orphan eviction by size. |
+| `checkdatasig_tests/checkdatasig_test` | `da61ce0` skipped `CheckPubKeyEncoding` for an empty signature (mempool only: STRICTENC is not a block flag). **Fixed** in a separate commit, with a Schnorr regression test. |
+
+Functional: `feature_dip0020_activation.py` expects DIP0020 opcodes to be
+disabled before activation, but `3c32e99` (bury old fork activations) enables
+them from `nSchnorrHeight`. The functional tests need the `dash_hash` module
+(`~/ftvenv`) and `BITCOIND`/`BITCOINCLI` pointing at `omegad`/`omega-cli`.
+
+Also: the `depends` libevent no longer links against the current glibc
+(`sysctl`); builds currently use the system libraries.
+
+
+10. Decisions (Rob, review of steps 2 and 3, 17 December 2026)
+-------------------------------------------------------------
+
+* Normalisation: only the ASCII space is a separator; no collapsing or
+  trimming (spec §2.2 updated).
+* Other step 2 assumptions approved: a raw push over 64 bytes gives no
+  name; exactly one OP_RETURN output, first item a data push in any
+  encoding; one output must pay the whole fee; admin before update before
+  registration; an update never changes the display name; nothing counts
+  before `nRoomNamesHeight`.
+* `roomnames::ConnectBlock` throws on a spent/input mismatch. The index must
+  catch it, log it and stop itself cleanly. It must never take the node down.
+* Fail closed: an empty `budgetScript` means no registration or renewal
+  counts; an empty `adminScript` means no override counts. The node refuses
+  to start if `nRoomNamesHeight` is set on mainnet or testnet while either
+  script is still a placeholder.
+* `smsgregistername` never returns a WIF.
+* Prune floor: the first room, "TEST ROOM", mainnet height 3 508 843
+  (txid `40e9e46fb1f16a1a804dd498cba5e5cbc9b9c58ecfa745f67f95fd19a6fefd1f`).
+* OD-01: mainnet `nRoomNamesHeight` = 3 600 000, after the 3 580 000
+  stall-recovery fork (`nPowEmergencyHeight`), about 60 days at target
+  spacing. Testnet: about 1 440 blocks above the testnet tip (Rob sends the
+  tip).
+* Two values per network in chainparams, never hard-coded: the room index
+  prune floor (mainnet 3 508 843) and `nRoomNamesHeight`. The name rules
+  only need undo data from `nRoomNamesHeight` onwards.
+* `smsgregistername`, and `smsgupdatename` with `renew`, refuse when
+  tip + 1 < `nRoomNamesHeight`: a transaction mined before activation is a
+  plain room and its fee is lost.

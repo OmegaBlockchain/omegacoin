@@ -35,6 +35,7 @@
 #include <evo/smsgroomtx.h>
 #include <evo/specialtx.h>
 #include <evo/specialtxman.h>
+#include <index/smsgnameindex.h>
 #include <index/smsgroomindex.h>
 #include <util/translation.h>
 #include <util/validation.h>
@@ -3006,21 +3007,95 @@ static UniValue smsgcreateroom(const JSONRPCRequest &request)
 #endif
 }
 
+/** Strict UTF-8 check (no overlong forms, no surrogates, at most U+10FFFF). */
+static bool IsValidUtf8(const std::string& s)
+{
+    size_t i = 0;
+    const size_t n = s.size();
+    while (i < n) {
+        const unsigned char c = s[i];
+        size_t len;
+        uint32_t cp;
+        if (c < 0x80) { i++; continue; }
+        else if ((c & 0xE0) == 0xC0) { len = 2; cp = c & 0x1F; }
+        else if ((c & 0xF0) == 0xE0) { len = 3; cp = c & 0x0F; }
+        else if ((c & 0xF8) == 0xF0) { len = 4; cp = c & 0x07; }
+        else return false;
+        if (i + len > n) return false;
+        for (size_t j = 1; j < len; j++) {
+            const unsigned char cc = s[i + j];
+            if ((cc & 0xC0) != 0x80) return false;
+            cp = (cp << 6) | (cc & 0x3F);
+        }
+        if ((len == 2 && cp < 0x80) || (len == 3 && cp < 0x800) || (len == 4 && cp < 0x10000)) return false;
+        if (cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) return false;
+        i += len;
+    }
+    return true;
+}
+
+/** True if the name index can answer queries now. */
+static bool NameIndexReady()
+{
+    return g_smsgnameindex && g_smsgnameindex->BlockUntilSyncedToCurrentChain() && !g_smsgnameindex->IsFailed();
+}
+
+/**
+ * Add the room name fields (RD-05) for a room transaction: "name" (or
+ * "name_hex" if the bytes are not valid UTF-8), "kind" and "owns_name".
+ * Returns false, adding nothing, if the name index has no record.
+ */
+static bool AddRoomNameFields(const uint256& txid, UniValue& obj, RoomTxKind& kind)
+{
+    const std::optional<RoomTxInfo> info = g_smsgnameindex->FindRoomTx(txid);
+    if (!info) return false;
+    kind = RoomTxKind(info->kind);
+    if (info->has_raw_name) {
+        if (IsValidUtf8(info->raw_name)) {
+            obj.pushKV("name", info->raw_name);
+        } else {
+            obj.pushKV("name_hex", HexStr(info->raw_name));
+        }
+    }
+    switch (kind) {
+    case RoomTxKind::UPDATE: obj.pushKV("kind", "update"); break;
+    case RoomTxKind::ADMIN: obj.pushKV("kind", "admin"); break;
+    default: obj.pushKV("kind", "room"); break;
+    }
+    bool owns = false;
+    if (!info->normalised.empty() && kind != RoomTxKind::UPDATE) {
+        int applied_height = -1;
+        const std::optional<roomnames::NameRecord> rec = g_smsgnameindex->FindName(info->normalised, applied_height);
+        owns = rec && rec->room_txid == txid &&
+               roomnames::GetState(&*rec, applied_height, Params().RoomNames()) != roomnames::State::FREE;
+    }
+    obj.pushKV("owns_name", owns);
+    return true;
+}
+
 static UniValue smsglistrooms(const JSONRPCRequest &request)
 {
-    if (request.fHelp || request.params.size() > 1)
+    if (request.fHelp || request.params.size() > 2)
         throw std::runtime_error(
-            "smsglistrooms ( flags_filter )\n"
+            "smsglistrooms ( flags_filter include_updates )\n"
             "\nList all SMSG rooms registered on the blockchain.\n"
             "\nArguments:\n"
-            "1. flags_filter  (numeric, optional) Filter by flags bitmask. Omit for all rooms.\n"
+            "1. flags_filter     (numeric, optional) Filter by flags bitmask. Omit for all rooms.\n"
+            "2. include_updates  (boolean, optional, default=false) Also list room name owner updates\n"
+            "                    (kind \"update\"). They are not rooms. Without the name index nothing is hidden.\n"
             "\nResult:\n"
             "[\n"
-            "  { \"txid\": \"...\", \"flags\": n, \"pubkey\": \"...\", \"retention_days\": n, \"height\": n, \"topic\": \"...\" }\n"
+            "  { \"txid\": \"...\", \"flags\": n, \"pubkey\": \"...\", \"retention_days\": n, \"height\": n, \"topic\": \"...\",\n"
+            "    \"name\": \"...\",       (string, if the name index is available) room name as written; \"name_hex\" if not valid UTF-8\n"
+            "    \"kind\": \"...\",       (string, if available) \"room\", \"update\" or \"admin\"\n"
+            "    \"owns_name\": bool    (boolean, if available) this room currently owns its name (owned or in grace)\n"
+            "  }\n"
             "]\n"
+            "\nRoom names can hold any bytes: escape them before display.\n"
             "\nExamples:\n"
             + HelpExampleCli("smsglistrooms", "")
-            + HelpExampleCli("smsglistrooms", "1"));
+            + HelpExampleCli("smsglistrooms", "1")
+            + HelpExampleCli("smsglistrooms", "null true"));
 
     if (!g_smsgroomindex)
         throw JSONRPCError(RPC_INTERNAL_ERROR, "SMSG room index not available.");
@@ -3034,6 +3109,9 @@ static UniValue smsglistrooms(const JSONRPCRequest &request)
         fFilter = true;
     }
 
+    const bool fIncludeUpdates = request.params.size() > 1 && !request.params[1].isNull() && request.params[1].get_bool();
+    const bool fNames = NameIndexReady();
+
     std::vector<std::pair<uint256, SmsgRoomIndexEntry>> rooms;
     if (!g_smsgroomindex->ListRooms(rooms))
         throw JSONRPCError(RPC_INTERNAL_ERROR, "Failed to read room index.");
@@ -3041,6 +3119,12 @@ static UniValue smsglistrooms(const JSONRPCRequest &request)
     UniValue result(UniValue::VARR);
     for (const auto& [txid, entry] : rooms) {
         if (fFilter && !(entry.nFlags & nFlagsFilter))
+            continue;
+
+        UniValue nameFields(UniValue::VOBJ);
+        RoomTxKind kind = RoomTxKind::ROOM;
+        const bool fHaveName = fNames && AddRoomNameFields(txid, nameFields, kind);
+        if (fHaveName && kind == RoomTxKind::UPDATE && !fIncludeUpdates)
             continue;
 
         std::string shortTxid = txid.ToString().substr(0, 12);
@@ -3058,6 +3142,7 @@ static UniValue smsglistrooms(const JSONRPCRequest &request)
         obj.pushKV("max_members", (int)entry.nMaxMembers);
         obj.pushKV("height", entry.nHeight);
         obj.pushKV("topic", topic);
+        if (fHaveName) obj.pushKVs(nameFields);
         result.push_back(obj);
     }
     return result;
@@ -3074,7 +3159,9 @@ static UniValue smsggetroominfo(const JSONRPCRequest &request)
             "\nResult:\n"
             "{\n"
             "  \"txid\": \"...\", \"flags\": n, \"pubkey\": \"...\", \"retention_days\": n,\n"
-            "  \"height\": n, \"confirmations\": n, \"topic\": \"...\", \"room_address\": \"...\"\n"
+            "  \"height\": n, \"confirmations\": n, \"topic\": \"...\", \"room_address\": \"...\",\n"
+            "  \"name\": \"...\" (or \"name_hex\"), \"kind\": \"room|update|admin\", \"owns_name\": bool\n"
+            "                       (if the name index is available; see smsglistrooms)\n"
             "}\n"
             "\nExamples:\n"
             + HelpExampleCli("smsggetroominfo", "\"abc123...\""));
@@ -3123,6 +3210,11 @@ static UniValue smsggetroominfo(const JSONRPCRequest &request)
     result.pushKV("height", entry.nHeight);
     result.pushKV("confirmations", nConfirmations);
     result.pushKV("topic", topic);
+    if (NameIndexReady()) {
+        UniValue nameFields(UniValue::VOBJ);
+        RoomTxKind kind = RoomTxKind::ROOM;
+        if (AddRoomNameFields(txid, nameFields, kind)) result.pushKVs(nameFields);
+    }
     return result;
 }
 
@@ -3525,7 +3617,7 @@ static const CRPCCommand commands[] =
     { "smsg",               "smsggetmessages",        &smsggetmessages,        {"topic","count"} },
     // Room management (0.20.3)
     { "smsg",               "smsgcreateroom",         &smsgcreateroom,         {"name","flags","retention_days"} },
-    { "smsg",               "smsglistrooms",          &smsglistrooms,          {"flags_filter"} },
+    { "smsg",               "smsglistrooms",          &smsglistrooms,          {"flags_filter","include_updates"} },
     { "smsg",               "smsggetroominfo",        &smsggetroominfo,        {"room_txid"} },
     { "smsg",               "smsgjoinroom",           &smsgjoinroom,           {"room_txid","privkey_wif"} },
     // Message anchoring (Phase 1 — Documentchain integration)

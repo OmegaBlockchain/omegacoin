@@ -1,0 +1,348 @@
+Omega Room Names — Specification v1
+====================================
+
+Status: agreed design, 17 December 2026. Applies to omegacoin (daemon index
+and RPC), every gateway, the mobile app and RoomService (RS).
+
+Base: omegacoin `master` at `dcbd2dd`. Code facts below were checked against
+that commit; re-check them if the code has moved on.
+
+
+0. Principles
+-------------
+
+| ID | Principle |
+|----|-----------|
+| RN-01 | **No consensus change.** `CheckSmsgRoomTx` and the `TRANSACTION_SMSG_ROOM` (type 8) payload stay as they are. Every rule here is an index rule: a deterministic function of chain data only. |
+| RN-02 | Every node, gateway and app that runs the same index code reaches the same answer for every name at every height. Gateways serve name state from their own omegad; they never reimplement the rules. |
+| RN-03 | SMSG message activity never affects ownership. Messages are off-chain, free ones live 48 hours, and nodes see different histories. |
+| RN-04 | The banned list and the reserved lists are policy (display and registration). They never change ownership. Ownership changes only through the transactions in §3–§5. |
+| RN-05 | Units are blocks. Mainnet and testnet target 60 s per block (`nPowTargetSpacing = 60`). |
+
+
+1. Parameters (chainparams)
+---------------------------
+
+| Name | Mainnet | Testnet | Regtest | Meaning |
+|------|---------|---------|---------|---------|
+| `nRoomNamesHeight` | **TBD by Rob** | TBD | 1 | First height at which room transactions take part in names. Earlier rooms keep working as rooms and own no names. |
+| `nRoomNameFee` | 10 OMEGA | 10 OMEGA | 10 OMEGA | Paid per registration and per renewal to the budget script. |
+| `budgetScript` | **placeholder** | placeholder | test key | Budget wallet. A P2SH 2-of-3 multisig is recommended. |
+| `adminScript` | **placeholder** | placeholder | test key | Admin override address. P2SH 2-of-3 multisig, keys held offline. |
+| `nRoomNameLease` | 525 600 | 525 600 | 200 | One year of blocks. |
+| `nRoomNameRenewWindow` | 43 200 | 43 200 | 20 | Renewal opens this many blocks before expiry (30 days). |
+| `nRoomNameGrace` | 43 200 | 43 200 | 20 | Owner-only renewal after expiry (30 days). |
+
+Changing any value later is a new rule version with its own activation height.
+
+
+2. Names
+--------
+
+### 2.1 Source
+
+The room name is the first push of the single OP_RETURN output that
+`smsgcreateroom` writes today (max 64 bytes). The daemon index does not store
+it today; `smsglistrooms` does not return it (TASK_mobileapp.md D-23).
+
+### 2.2 Normalisation `N(s)`
+
+1. Reject (ineligible) if any byte is ≥ 0x80.
+2. ASCII lowercase.
+3. Replace `-` and `_` with a space.
+
+Nothing else changes: no collapsing, no trimming. Only the ASCII space
+(0x20) is a separator. Tabs, newlines and other control characters, and
+leading, trailing or double spaces (including those made by step 3, such as
+`new--york` or `-london`), make the name ineligible under §2.3.
+
+### 2.3 Eligibility
+
+A name is **eligible** if `N(s)` matches `^[a-z0-9]+( [a-z0-9]+)*$` and is
+1–64 characters long. Ineligible names never own a name.
+
+Clients must still escape every displayed room name. Rooms without a name
+(ineligible, duplicate, pre-activation) can carry any bytes in the OP_RETURN.
+
+### 2.4 Display
+
+| Room | Shown as |
+|------|----------|
+| The room that currently owns name `n` | the on-chain name as written (for example `London`) |
+| Any other room (duplicate, ineligible, lapsed, pre-activation) | `<name as written>#<first 12 hex of txid>` |
+| Owner room in grace (§6) | name plus an "expired" badge |
+
+`#` can never appear in an eligible name, so a suffixed display cannot be
+spoofed by registering a look-alike literal name. The 12 hex characters are
+the same ones used in the topic `omega.room.<txid[0:12]>`.
+
+
+3. Registration transaction (R)
+-------------------------------
+
+A type 8 transaction at height `h ≥ nRoomNamesHeight` is a registration for
+`N(name)` when **all** hold:
+
+1. The name is eligible.
+2. One output pays at least `nRoomNameFee` to `budgetScript`.
+3. The name is **free** at `h` (§6). Within one block, transactions are taken
+   in block order, so the first valid one wins.
+
+Effect: the name is owned by `owner = payload.vchRoomPubKey`. The room is this
+transaction (`room_txid`, topic `omega.room.<txid[0:12]>`). `expiry = h +
+nRoomNameLease`. Flags and retention come from the payload.
+
+If any condition fails, the transaction is an ordinary room without a name.
+A fee already paid is not refunded, so clients must check availability first
+(§9).
+
+Anyone may register a name for any public key. RS uses this to register on
+behalf of a buyer, and buyers never send a private key to anyone.
+
+
+4. Owner update transaction (U)
+-------------------------------
+
+A type 8 transaction is an update for name `n` when:
+
+1. `N(name) = n` and `n` is **owned** or in **grace**.
+2. At least one input spends an output whose `scriptPubKey` is exactly
+   P2PKH(`Hash160(current owner pubkey)`).
+
+**Check condition 2 against the spent output, read from block undo data.**
+Never trust a public key pushed in a `scriptSig`: a P2SH output with a
+trivial redeem script would let anyone push the owner's public key.
+
+Effects, applied in this order:
+
+| Step | Condition | Effect |
+|------|-----------|--------|
+| Renew | An output pays ≥ `nRoomNameFee` to `budgetScript` **and** `expiry − nRoomNameRenewWindow ≤ h < expiry + nRoomNameGrace` | `expiry += nRoomNameLease` (from the old expiry, never from `h`) |
+| Settings | always | `flags = payload.nFlags`; `retention = payload.nRetentionDays` |
+| Transfer | `payload.vchRoomPubKey ≠ owner` | `owner = payload.vchRoomPubKey` |
+
+An update never creates a room. The name keeps its original `room_txid` and
+topic. A fee paid outside the window renews nothing, so the RPC must refuse
+to build that transaction.
+
+Renewal therefore works only in the last 30 days before expiry and the 30
+days of grace. That enforces "1 year only": nobody can stack years.
+
+A type 8 transaction that fails condition 2 is treated as a registration
+attempt (§3).
+
+
+5. Admin override transaction (A)
+---------------------------------
+
+A type 8 transaction is an admin override for `N(name)` when the name is
+eligible and at least one input spends an output whose `scriptPubKey` equals
+`adminScript` (checked from undo data; consensus has already checked the
+multisig signatures).
+
+Effect, in any state: the name moves to **this** transaction's room (new
+`room_txid` and topic). `owner = payload.vchRoomPubKey`, flags and retention
+come from the payload, `expiry = h + nRoomNameLease`, and no fee is
+needed. The previous room keeps working, displayed with its suffix.
+
+Used for trademark disputes, for revoking abusive names (override to a key
+the admin holds), and for court orders.
+
+
+6. Lease states
+---------------
+
+For an owned name with expiry `E`, evaluated at height `h`:
+
+| State | Range | What is possible |
+|-------|-------|------------------|
+| owned | `h < E` | Owner updates; renewal only when `h ≥ E − W` |
+| grace | `E ≤ h < E + G` | Owner can renew (from `E`); registrations by others fail; shown as expired |
+| free | `h ≥ E + G`, or never registered | The next valid registration takes the name; the old room stays, suffixed |
+
+`W = nRoomNameRenewWindow`, `G = nRoomNameGrace`. An admin override applies
+in every state.
+
+
+7. Keys
+-------
+
+| ID | Rule |
+|----|------|
+| RN-20 | **Owner key**: the key in the current ownership record. It proves control (spends the owner coin in updates), signs moderation commands and rekey messages, and is **never shared**. |
+| RN-21 | **Owner coin**: every R, U and A transaction built by our tools leaves one small output (default 0.001 OMEGA) at P2PKH(owner). The next update spends it. Tools must keep owner coins out of normal coin selection. |
+| RN-22 | **Member key** (private mode only): a random secp256k1 key made by the owner's app for each epoch. It is never on-chain. Members import it to read private-mode messages, which are sent to its address. |
+| RN-23 | Today's private-room invite hands out the room private key (TASK_mobileapp.md §4.3, §4.6), so every member holds the owner key. That must stop before names are sold: invites carry the member key only. |
+
+
+8. Private mode and member removal
+----------------------------------
+
+### 8.1 Mode
+
+The mode is the OPEN bit of the current flags (§4). Open: messages go to the
+room topic. Private: messages go to the current member key's address, and
+apps ignore anything still posted to the topic. Switching is an owner update
+(no fee). It is not retroactive.
+
+### 8.2 Rekey message (one tap to remove a member)
+
+Removing a member, or switching to private, starts a new epoch:
+
+1. The owner's app makes a new member key `K`.
+2. For each remaining member public key `P_i`: `k_i = HKDF-SHA256(ECDH(e,
+   P_i), info = "omega-rekey-v1" ‖ room_txid ‖ epoch)`, then
+   `C_i = AES-256-GCM(k_i, nonce = 12 zero bytes, K)`. Each `k_i` is used
+   once, so the fixed nonce is safe.
+3. Binary message, sent hex-encoded (`decodehex`):
+
+   ```
+   "OMRK" | ver u8 = 1 | room_txid 32 | epoch u32 | E (33, ephemeral pubkey)
+   | count u16 | count × (C_i 32 + tag 16) | sig 65
+   ```
+
+   `sig` is a compact ECDSA signature by the owner key (or a delegated
+   moderator key) over SHA-256 of all preceding bytes. Apps verify it against
+   the owner in the name index, and check that the epoch increases.
+4. Entries carry no member identifiers, so the message does not reveal who
+   is a member. Each member derives `k_i` once and tries it on at most
+   `count` entries.
+
+Size: 48 bytes per member. One free message (24 000 bytes) carries about
+490 members; one paid message (512 KiB) about 10 900.
+
+### 8.3 Transport
+
+* Topic messages cannot be paid on current builds (TASK_mobileapp.md §5.1).
+  Send the rekey as a **paid direct message to the address of the previous
+  member key**, with `days_retention = 31`. Every current member can open
+  the envelope. Only the remaining members can unwrap `K`.
+* First private epoch (no previous key): send it on the room topic (free, 48
+  hours) and as direct invites.
+* A member who is away longer sends a signed `key_request` direct message.
+  The owner's or a moderator's app answers automatically with a one-entry
+  rekey, unless that member has been removed.
+* Members keep old member keys to read history. A removed member keeps what
+  they already received.
+* Rooms above about 10 000 members need tree-based group keys (MLS, RFC
+  9420). That is out of scope for v1.
+
+
+9. Clients: availability and policy
+-----------------------------------
+
+### 9.1 Before paying
+
+Every client checks name state at the tip and the mempool before building a
+registration. It also screens the name (§10). A taken or blocked name is
+refused before any fee is paid.
+
+### 9.2 Old software
+
+Nodes and apps without this index see each update as a separate room. All
+gateways must run the new omegad before `nRoomNamesHeight`.
+
+
+10. Banned names (policy)
+-------------------------
+
+Data: `omega_banned_terms.csv`, with columns `term, ascii_form, language,
+category, match, action, source, note`.
+
+### 10.1 Matching (normative)
+
+1. Unicode NFKC, then casefold.
+2. ASCII form for Latin scripts: strip combining marks (NFKD), map
+   `ł→l ß→ss æ→ae ø→o đ→d ı→i œ→oe þ→th ð→d`, replace `- _ . + &` with spaces,
+   collapse spaces.
+3. Remove every `allow` phrase (whole phrase) from the name first.
+4. Test two variants: as is, and with `0→o 1→i 3→e 4→a 5→s 7→t`.
+5. `match = word`: the term must appear as whole words or a whole phrase.
+   `match = substring`: anywhere, also in the variant with spaces removed.
+   Only a short list of safe stems is marked substring.
+6. Terms with no ASCII form (Cyrillic, Arabic, CJK …) match the NFKC
+   casefolded original name: whole words for scripts with spaces, substring
+   for scripts without (Chinese, Japanese, Thai).
+
+Never use substring matching for ordinary terms. It would ban Essex and
+Sussex.
+
+### 10.2 Actions
+
+| Action | Effect |
+|--------|--------|
+| block | Registration refused by app, RS and gateways; hidden from directory and search everywhere |
+| reserve | Registration refused for everyone except RS; hidden if anyone else holds it |
+| review | Hidden from directory and search until an admin approves it; still joinable by direct link |
+| allow | Exception phrase, removed before matching (for example `maine coon`) |
+
+### 10.3 Distribution
+
+The list is a signed, versioned file, signed with the takedown-list admin key
+(TASK_mobileapp MQ-07). Gateways and apps apply the newest valid version.
+
+Two external sources are merged on gateways only, never shipped in the app:
+
+* **IWF Keywords List** (child sexual abuse terms). It is licensed to IWF
+  Members and must stay private.
+* **Proscribed organisations**: Terrorism Act 2000 Schedule 2 (gov.uk and
+  legislation.gov.uk, Open Government Licence) and the EU terrorist list.
+  Re-import them when they change.
+
+The LDNOOBW part is CC BY 4.0: keep the attribution in a NOTICE file.
+
+
+11. Reserved names
+------------------
+
+| Source | Rule |
+|--------|------|
+| `omega_reserved_brands.csv`, `reserve = yes` | RS registers these at launch, holds them and never sells them. A verified rights holder gets the name by transfer to their own key, free of charge; they pay renewals from then on. Verification: a request from the brand's official domain plus a company registry check. |
+| `omega_reserved_brands.csv`, `reserve = no` | Ordinary words (mars, shell, orange …). Not pre-registered; handled by disputes. |
+| banned list `action = reserve` | Official and impersonation names (omega, support, admin …). RS registers and holds them. |
+
+### 11.1 Disputes (terms shown before payment)
+
+* A name identical or confusingly similar to a trademark, registered without
+  a legitimate interest and in bad faith, can be moved to the rights holder
+  by admin override (§5), without refund. This roughly follows the domain
+  dispute policy (UDRP).
+* Decisions are case by case: `apple` for fruit growers is legitimate;
+  `adidas` for a trainer reseller is not.
+* Have a lawyer check the wording.
+
+
+12. Gateway requirements
+------------------------
+
+| ID | Requirement |
+|----|-------------|
+| GW-01 | Run the new omegad; answer name queries from `smsgnameinfo` / `smsglistnames`. Never compute name state independently. |
+| GW-02 | Directory and search apply §2.4 display and §10 screening. |
+| GW-03 | API: name lookup, availability check (tip plus mempool), directory with paging. |
+| GW-04 | IWF and proscribed lists are applied on the gateway only (§10.3). |
+| GW-05 | Upgrade before `nRoomNamesHeight`. |
+
+
+13. App requirements
+--------------------
+
+| ID | Requirement |
+|----|-------------|
+| AP-01 | Registration screen: live availability and screening, fee shown (10 OMEGA plus network fee), dispute terms accepted before paying. |
+| AP-02 | Owner screen: expiry date, renew button active only inside the window or grace, transfer to a public key, open/private switch. |
+| AP-03 | Private mode per §8: member keys, one-tap remove (rekey), key requests answered automatically. |
+| AP-04 | Invites carry the member key only, never the owner key (RN-23). |
+| AP-05 | Moderation commands are signed by the owner key and verified against the index owner. |
+| AP-06 | Buying a name: the buyer's app makes the new owner key and sends only the public key; it verifies the transfer on-chain before releasing escrow. |
+
+
+14. Open decisions
+------------------
+
+| ID | Decision | Owner |
+|----|----------|-------|
+| OD-01 | `nRoomNamesHeight` for mainnet and testnet | Rob |
+| OD-02 | Budget and admin multisig scripts | Rob |
+| OD-03 | ~~Sales channel~~ **Decided:** the app marketplace (`omega.marketplace`), 100 listings at a time, cheapest first (TASK_room_service.md §2) | Rob |
+| OD-04 | Dispute terms wording (legal check) | Rob |

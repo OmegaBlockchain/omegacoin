@@ -16,6 +16,8 @@ from test_framework.test_framework import DashTestFramework
 from test_framework.util import assert_equal, assert_greater_than
 
 LOOKBACK = 30
+PERIOD = LOOKBACK // 2  # check interval
+GRACE = 2 * LOOKBACK    # registration grace (regtest has no phantom purge)
 QUORUM_TYPES = {"llmq_test": 100, "llmq_test_instantsend": 104, "llmq_test_v17": 102,
                 "llmq_test_dip0024": 103, "llmq_test_platform": 106}
 
@@ -47,7 +49,7 @@ class LLMQLivenessTest(DashTestFramework):
 
         self.log.info("No bans before any quorum: quorums are not demonstrably active")
         self.bump_mocktime(1)
-        node.generate(2 * LOOKBACK)
+        node.generate(GRACE + PERIOD)  # every registration grace has run out
         self.sync_blocks()
         assert all(s == "ENABLED" for s in self.statuses().values())
 
@@ -57,7 +59,7 @@ class LLMQLivenessTest(DashTestFramework):
         with node.assert_debug_log(["liveness ban: MN"]):
             self.mine_quorum()
             self.bump_mocktime(1)
-            node.generate(2)  # the check runs every nSuperblockCycle / 4 = 2 blocks
+            node.generate(PERIOD - node.getblockcount() % PERIOD)  # up to the next check
             self.sync_blocks()
         members = self.quorum_members()
         status = self.statuses()
@@ -68,11 +70,11 @@ class LLMQLivenessTest(DashTestFramework):
         for protx in outsiders:
             assert_equal(status[protx], "POSE_BANNED")
 
-        self.log.info("Quorums stop: after the lookback nobody else is banned")
+        self.log.info("Quorums stop: once no success is within the lookback, nobody else is banned")
         node.sporkupdate("SPORK_17_QUORUM_DKG_ENABLED", 4070908800)
         self.wait_for_sporks_same()
         self.bump_mocktime(1)
-        node.generate(LOOKBACK + 10)
+        node.generate(LOOKBACK + 2 * PERIOD)
         self.sync_blocks()
         status = self.statuses()
         for protx in members:

@@ -1055,17 +1055,18 @@ bool CDeterministicMNManager::BuildNewListFromBlock(const CBlock& block, const C
     //
     // Banned MNs can be revived by submitting a ProUpServTx once the service is online.
     if (nHeight > ghostParams.nHPMasternodeHeight) {
-        const int nLivenessPeriod   = ghostParams.nSuperblockCycle / 4;
-        const int nLivenessLookback = ghostParams.MNLivenessLookback(nHeight); // 0: no liveness ban
-        // From the phantom purge fork the new-registration grace is tightened from a full
-        // superblock cycle (~30 days) to 1/8 of it, so a newly registered node reaches its
+        const auto liveness = ghostParams.MNLiveness(nHeight);
+        const int nLivenessPeriod   = liveness.period;
+        const int nLivenessLookback = liveness.lookback; // 0: no liveness ban
+        // From the phantom purge fork the new-registration grace is tightened from twice the
+        // lookback (on mainnet ~30 days) to a quarter of it, so a newly registered node reaches its
         // first liveness check sooner while still getting a realistic chance to appear in a
         // DKG first. The sweep only acts while quorums are demonstrably active (see the
         // quorumsActive guard below). A revived MN gets the same grace measured from
         // nPoSeRevivedHeight, so a genuine operator recovering via ProUpServTx is not
         // re-banned before it has had a realistic chance to appear in a DKG.
         const bool fPostPhantomPurge = ghostParams.nPhantomPurgeHeight > 0 && nHeight >= ghostParams.nPhantomPurgeHeight;
-        const int nRegistrationGrace = fPostPhantomPurge ? ghostParams.nSuperblockCycle / 8 : ghostParams.nSuperblockCycle;
+        const int nRegistrationGrace = fPostPhantomPurge ? liveness.grace_after_purge : liveness.grace;
         if (nLivenessLookback > 0 && (nHeight % nLivenessPeriod) == 0) {
             bool quorumsActive = false;
             newList.ForEachMN(true /* onlyValid */, [&](const auto& dmn) {

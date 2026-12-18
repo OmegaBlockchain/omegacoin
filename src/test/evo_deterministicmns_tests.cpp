@@ -850,52 +850,68 @@ BOOST_AUTO_TEST_CASE(verify_db_legacy)
     FuncVerifyDB(setup);
 }
 
-// Liveness ban lookback (consensus: bans decide who is paid). Mainnet keeps the
-// first release's nSuperblockCycle / 2; testnet changes only from
+// Liveness ban rule (consensus: bans decide who is paid). Mainnet keeps the first
+// release's values (from nSuperblockCycle); testnet changes only from
 // nMNLivenessLookbackHeight, so old blocks stay valid on reindex; devnet keeps the
-// old rule; regtest has no liveness ban unless -mnlivenesslookback is set.
-BOOST_AUTO_TEST_CASE(mn_liveness_lookback_params)
+// old rule; regtest has no liveness ban unless -mnlivenesslookback is set. From the
+// change height period, grace and post-purge grace derive from the lookback as
+// lookback / 2, 2 * lookback and lookback / 4.
+static void CheckLiveness(const Consensus::Params::MNLivenessRule& r, int lookback, int period, int grace, int grace_after_purge)
+{
+    BOOST_CHECK_EQUAL(r.lookback, lookback);
+    BOOST_CHECK_EQUAL(r.period, period);
+    BOOST_CHECK_EQUAL(r.grace, grace);
+    BOOST_CHECK_EQUAL(r.grace_after_purge, grace_after_purge);
+}
+
+BOOST_AUTO_TEST_CASE(mn_liveness_params)
 {
     const int max = std::numeric_limits<int>::max();
 
     const auto main = CreateChainParams(CBaseChainParams::MAIN)->GetConsensus();
-    for (const int h : {0, main.nHPMasternodeHeight, main.nHPMasternodeHeight + 1, 3600000, max}) {
-        BOOST_CHECK_EQUAL(main.MNLivenessLookback(h), 17500);
-        BOOST_CHECK_EQUAL(main.MNLivenessLookback(h), main.nSuperblockCycle / 2);
+    BOOST_CHECK_EQUAL(main.nSuperblockCycle, 35000);
+    for (const int h : {0, main.nHPMasternodeHeight, main.nHPMasternodeHeight + 1, main.nPhantomPurgeHeight, max}) {
+        CheckLiveness(main.MNLiveness(h), 17500, 8750, 35000, 4375);
     }
 
     auto test = CreateChainParams(CBaseChainParams::TESTNET)->GetConsensus();
+    BOOST_CHECK_EQUAL(test.nSuperblockCycle, 24);
     BOOST_CHECK_EQUAL(test.nMNLivenessLookback, 2880);
     for (const int h : {0, test.nHPMasternodeHeight, 1000000, max - 1}) {
-        BOOST_CHECK_EQUAL(test.MNLivenessLookback(h), test.nSuperblockCycle / 2); // 12, as released
+        CheckLiveness(test.MNLiveness(h), 12, 6, 24, 3); // as released
     }
-    test.nMNLivenessLookbackHeight = 500000; // once a height is chosen
-    BOOST_CHECK_EQUAL(test.MNLivenessLookback(499999), test.nSuperblockCycle / 2);
-    BOOST_CHECK_EQUAL(test.MNLivenessLookback(500000), 2880);
-    BOOST_CHECK_EQUAL(test.MNLivenessLookback(max), 2880);
+    test.nMNLivenessLookbackHeight = 500000; // stand-in for the chosen height
+    CheckLiveness(test.MNLiveness(499999), 12, 6, 24, 3);
+    CheckLiveness(test.MNLiveness(500000), 2880, 1440, 5760, 720);
+    CheckLiveness(test.MNLiveness(max), 2880, 1440, 5760, 720);
 
     gArgs.SoftSetBoolArg("-devnet", true);
     const auto dev = CreateChainParams(CBaseChainParams::DEVNET)->GetConsensus();
     gArgs.ForceRemoveArg("devnet");
-    // Change height INT_MAX: never reached by a block.
-    for (const int h : {0, 1, 1000000, max - 1}) {
-        BOOST_CHECK_EQUAL(dev.MNLivenessLookback(h), dev.nSuperblockCycle / 2);
+    for (const int h : {0, 1, 1000000, max - 1}) { // change height INT_MAX: never reached by a block
+        CheckLiveness(dev.MNLiveness(h), dev.nSuperblockCycle / 2, dev.nSuperblockCycle / 4,
+                      dev.nSuperblockCycle, dev.nSuperblockCycle / 8);
     }
 
     const auto reg = CreateChainParams(CBaseChainParams::REGTEST)->GetConsensus();
     for (const int h : {0, 1, 1000, max}) {
-        BOOST_CHECK_EQUAL(reg.MNLivenessLookback(h), 0); // off
+        BOOST_CHECK_EQUAL(reg.MNLiveness(h).lookback, 0); // off
+        BOOST_CHECK_GT(reg.MNLiveness(h).period, 0);      // never a modulo by zero
     }
     gArgs.ForceSetArg("-mnlivenesslookback", "30");
-    BOOST_CHECK_EQUAL(CreateChainParams(CBaseChainParams::REGTEST)->GetConsensus().MNLivenessLookback(1), 30);
+    CheckLiveness(CreateChainParams(CBaseChainParams::REGTEST)->GetConsensus().MNLiveness(1), 30, 15, 60, 7);
+    gArgs.ForceSetArg("-mnlivenesslookback", "1");
+    CheckLiveness(CreateChainParams(CBaseChainParams::REGTEST)->GetConsensus().MNLiveness(1), 1, 1, 2, 0);
+    gArgs.ForceSetArg("-mnlivenesslookback", "1000000");
+    CheckLiveness(CreateChainParams(CBaseChainParams::REGTEST)->GetConsensus().MNLiveness(1), 1000000, 500000, 2000000, 250000);
     gArgs.ForceSetArg("-mnlivenesslookback", "0");
-    BOOST_CHECK_EQUAL(CreateChainParams(CBaseChainParams::REGTEST)->GetConsensus().MNLivenessLookback(1), 0);
-    for (const char* bad : {"-1", "abc", "", "99999999999"}) {
+    BOOST_CHECK_EQUAL(CreateChainParams(CBaseChainParams::REGTEST)->GetConsensus().MNLiveness(1).lookback, 0);
+    for (const char* bad : {"-1", "abc", "", "1000001", "99999999999"}) {
         gArgs.ForceSetArg("-mnlivenesslookback", bad);
         BOOST_CHECK_THROW(CreateChainParams(CBaseChainParams::REGTEST), std::runtime_error);
     }
     gArgs.ForceRemoveArg("mnlivenesslookback");
-    BOOST_CHECK_EQUAL(CreateChainParams(CBaseChainParams::REGTEST)->GetConsensus().MNLivenessLookback(1), 0);
+    BOOST_CHECK_EQUAL(CreateChainParams(CBaseChainParams::REGTEST)->GetConsensus().MNLiveness(1).lookback, 0);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

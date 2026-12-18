@@ -201,10 +201,14 @@ public:
         // The exclusion list (src/evo/phantom_exclusions.h) must also be finalised per
         // Step 1 of PHANTOM_MN_REMEDIATION_PLAN.md before shipping. 0 disables the purge.
         consensus.nPhantomPurgeHeight = 3300000;
-        // Liveness ban lookback: unchanged from the first release (nSuperblockCycle / 2).
+        // Liveness ban: unchanged from the first release (derived from nSuperblockCycle):
+        // lookback 17,500, check every 8,750, grace 35,000 (4,375 after the purge).
         consensus.nMNLivenessLookback = 17500;
         consensus.nMNLivenessLookbackHeight = 0;
-        assert(consensus.nMNLivenessLookback == consensus.nSuperblockCycle / 2);
+        assert(consensus.MNLiveness(0).lookback == consensus.nSuperblockCycle / 2);
+        assert(consensus.MNLiveness(0).period == consensus.nSuperblockCycle / 4);
+        assert(consensus.MNLiveness(0).grace == consensus.nSuperblockCycle);
+        assert(consensus.MNLiveness(0).grace_after_purge == consensus.nSuperblockCycle / 8);
         // The purge height must stay a multiple of the LLMQ_5_3 dkgInterval (24) so the
         // first post-fork DKG cycle starts exactly at the fork with the freshly purged
         // list; a misaligned height wastes the first cycle on a forced null commitment.
@@ -492,10 +496,12 @@ public:
         consensus.nConfidentialSmsgHeight = 100;
         consensus.nHPMasternodeHeight = 100;
         consensus.nPhantomPurgeHeight = 0; // phantom exclusion list is mainnet-only; disabled here
-        // Liveness ban lookback: about two days from nMNLivenessLookbackHeight; below it
-        // nSuperblockCycle / 2 (12 blocks), so that old blocks stay valid on reindex.
-        // TODO(Rob): set nMNLivenessLookbackHeight to a future testnet height. Until then the
-        // old lookback applies at every height.
+        // Liveness ban from nMNLivenessLookbackHeight: lookback about two days, a daily check
+        // (1,440), grace four days (5,760; 720 after a purge). Below it the first release's
+        // values from nSuperblockCycle (12 / 6 / 24 / 3), so that old blocks stay valid on
+        // reindex.
+        // TODO(Rob): set nMNLivenessLookbackHeight to testnet tip + 1,440. Until then the old
+        // rule applies at every height.
         consensus.nMNLivenessLookback = 2880;
         consensus.nMNLivenessLookbackHeight = std::numeric_limits<int>::max();
         consensus.nPhantomForkEnforcementHeight = 0; // disabled (no purge on this network)
@@ -1371,9 +1377,10 @@ void CRegTestParams::UpdateMNLivenessFromArgs(const ArgsManager& args)
 {
     if (!args.IsArgSet("-mnlivenesslookback")) return;
     int lookback;
-    if (!ParseInt32(args.GetArg("-mnlivenesslookback", ""), &lookback) || lookback < 0) {
-        throw std::runtime_error(strprintf("Invalid -mnlivenesslookback (%s): must be 0 or more blocks",
-                                           args.GetArg("-mnlivenesslookback", "")));
+    if (!ParseInt32(args.GetArg("-mnlivenesslookback", ""), &lookback) || lookback < 0 ||
+            lookback > Consensus::Params::MAX_MN_LIVENESS_LOOKBACK) {
+        throw std::runtime_error(strprintf("Invalid -mnlivenesslookback (%s): must be 0 to %d blocks",
+                                           args.GetArg("-mnlivenesslookback", ""), Consensus::Params::MAX_MN_LIVENESS_LOOKBACK));
     }
     LogPrintf("Setting the masternode liveness ban lookback to %d (0: off)\n", lookback);
     consensus.nMNLivenessLookback = lookback;

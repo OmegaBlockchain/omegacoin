@@ -217,13 +217,13 @@ Masternode tests still failing with the setup change (investigated 18 Dec):
   (Rob, 18 Dec): own consensus parameter `nMNLivenessLookback` from
   `nMNLivenessLookbackHeight`, the old rule below it. Mainnet 17,500 from 0
   (unchanged, asserted equal to 35000 / 2); testnet 2,880 from a future
-  height (TODO(Rob): height; until then unchanged); devnet unchanged; regtest
-  off, `-mnlivenesslookback=<n>` switches it on. New tests:
-  `mn_liveness_lookback_params` (unit) and `feature_llmq_liveness.py`. Both
-  tests above now pass. Still to review: the period (nSuperblockCycle / 4)
-  and the registration grace (nSuperblockCycle, or / 8 after the purge) also
-  scale with the cycle: on testnet a new masternode is checked after 24
-  blocks.
+  height (TODO(Rob): testnet tip + 1,440; until then unchanged); devnet
+  unchanged; regtest off, `-mnlivenesslookback=<n>` switches it on. From the
+  same height the check interval is lookback / 2 and the registration grace
+  2 × lookback (lookback / 4 after the purge), Rob, 18 Dec: mainnet stays
+  8,750 / 35,000 / 4,375 (asserted); testnet daily check, four days' grace.
+  New tests: `mn_liveness_params` (unit) and `feature_llmq_liveness.py`.
+  Both tests above now pass.
 * `feature_llmq_is_cl_conflicts` (intermittent, passed 2 of 3): on regtest
   V19 and DIP0024 share a 300-block window (upstream params, cee3476e3 and
   644470631) and activate together at 902. Recovered signatures made under
@@ -235,9 +235,9 @@ Masternode tests still failing with the setup change (investigated 18 Dec):
   by Rob): framework `HIGHPERFORMANCE_MASTERNODE_COLLATERAL` and
   `feature_llmq_hpmn.py` updated; `feature_dip3_v19` passes.
   `feature_llmq_hpmn` then fails in `test_hpmn_payments`: an HPMN is paid 10
-  blocks in a row, the test expects 4. HPMN `voting_weight` (consecutive
-  payments) is 10, changed in the same commit. Awaiting Rob's confirmation;
-  test unchanged.
+  blocks in a row, the test expected 4. HPMN `voting_weight` (consecutive
+  payments) is 10, changed in the same commit; confirmed by Rob (payments
+  proportional to collateral). Test updated.
 * `feature_llmq_simplepose` (open): after repair, the isolated masternode
   does not resync. The test's 601 s mocktime jump exceeds the block download
   timeout (60 s on regtest) while a block is in flight from node 0, its only

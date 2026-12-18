@@ -105,13 +105,18 @@ name: rooms can carry any bytes.
 
 ## Other changes
 
-- **Masternode liveness ban lookback is its own consensus parameter.** The
-  ban (masternodes with no successful DKG within the lookback are banned)
-  used half the superblock cycle as its lookback.
-  - Mainnet: unchanged, 17,500 blocks.
-  - Testnet: about two days (2,880 blocks) from a testnet height still to be
-    chosen; below it, 12 blocks as before, so that reindexing testnet still
-    accepts old blocks. Until the height is set, nothing changes on testnet.
+- **Masternode liveness ban has its own consensus parameter.** The ban
+  (masternodes with no successful DKG within the lookback are banned) took
+  its lookback, check interval and registration grace from the superblock
+  cycle. They now derive from a lookback set per network: check every
+  lookback / 2 blocks, grace 2 × lookback (lookback / 4 after the phantom
+  purge).
+  - Mainnet: unchanged: lookback 17,500, check every 8,750, grace 35,000
+    (4,375 after the purge).
+  - Testnet: from a testnet height still to be chosen, lookback about two
+    days (2,880), a daily check and four days' grace. Below it the old
+    values (12 / 6 / 24), so that reindexing testnet still accepts old
+    blocks. Until the height is set, nothing changes on testnet.
   - Regtest: off by default (the 5-block lookback banned most test
     masternodes); `-mnlivenesslookback=<n>` switches it on.
 - **Index initial sync saved its position one block ahead.** During the

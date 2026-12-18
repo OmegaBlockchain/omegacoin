@@ -112,16 +112,30 @@ struct Params {
     /** Block height of the one-time phantom-masternode purge (hard-coded proTxHash exclusion).
      *  0 disables the purge. See PHANTOM_MN_REMEDIATION_PLAN.md. */
     int nPhantomPurgeHeight;
-    /** Masternode liveness ban (BuildNewListFromBlock): from nHPMasternodeHeight, a masternode
-     *  with no successful DKG within the lookback is banned. From nMNLivenessLookbackHeight the
-     *  lookback is nMNLivenessLookback blocks, 0 meaning no liveness ban; below it, it is
-     *  nSuperblockCycle / 2, as first released. Bans decide who is paid, which every block is
-     *  checked against: never change the lookback below a height already on the chain. */
+    /** Masternode liveness ban (BuildNewListFromBlock): from nHPMasternodeHeight, every
+     *  `period` blocks, a masternode with no successful DKG within `lookback` blocks is banned
+     *  unless registered (or revived) within `grace` blocks (`grace_after_purge` from
+     *  nPhantomPurgeHeight). From nMNLivenessLookbackHeight all four derive from
+     *  nMNLivenessLookback (0: no liveness ban) with the first release's ratios; below it they
+     *  derive from nSuperblockCycle, as first released. Bans decide who is paid, which every
+     *  block is checked against: never change the rule below a height already on the chain. */
     int nMNLivenessLookback{0};
     int nMNLivenessLookbackHeight{std::numeric_limits<int>::max()};
-    int MNLivenessLookback(int nHeight) const
+    /** Bounds 2 * lookback well inside int. */
+    static constexpr int MAX_MN_LIVENESS_LOOKBACK = 1000000;
+    struct MNLivenessRule {
+        int lookback;          //!< 0: no liveness ban
+        int period;
+        int grace;
+        int grace_after_purge;
+    };
+    MNLivenessRule MNLiveness(int nHeight) const
     {
-        return nHeight >= nMNLivenessLookbackHeight ? nMNLivenessLookback : nSuperblockCycle / 2;
+        if (nHeight >= nMNLivenessLookbackHeight) {
+            const int l = nMNLivenessLookback;
+            return {l, l / 2 > 0 ? l / 2 : 1, 2 * l, l / 4};
+        }
+        return {nSuperblockCycle / 2, nSuperblockCycle / 4, nSuperblockCycle, nSuperblockCycle / 8};
     }
     /** Block height at which peers below FORK_3300000_MIN_PROTO_VERSION are disconnected.
      *  Set below nPhantomPurgeHeight so pre-purge nodes fall off before the split. 0 disables. */

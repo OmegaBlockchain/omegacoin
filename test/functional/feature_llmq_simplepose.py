@@ -81,7 +81,10 @@ class LLMQSimplePoSeTest(DashTestFramework):
 
     def force_old_mn_proto(self, mn):
         self.stop_node(mn.node.index)
-        self.start_masternode(mn, ["-pushversion=70216"])
+        # Omega: peers below MIN_PEER_PROTO_VERSION (70232, 671ef20b6) are disconnected, so
+        # the outdated MN reports 70232: connectable, but below MIN_MASTERNODE_PROTO_VERSION
+        # (70233) for DKGs. Dash used 70216.
+        self.start_masternode(mn, ["-pushversion=70232"])
         self.connect_nodes(mn.node.index, 0)
         self.reset_probe_timeouts()
         return False, True
@@ -190,6 +193,7 @@ class LLMQSimplePoSeTest(DashTestFramework):
                 self.nodes[0].sendtoaddress(addr, 0.1)
                 self.nodes[0].protx('update_service', mn.proTxHash, '127.0.0.1:%d' % p2p_port(mn.node.index), mn.keyOperator, "", addr)
                 # Make sure this tx "safe" to mine even when InstantSend and ChainLocks are no longer functional
+                self.sync_blocks_before_jump()
                 self.bump_mocktime(60 * 10 + 1)
                 self.nodes[0].generate(1)
                 assert not self.check_banned(mn)
@@ -210,8 +214,18 @@ class LLMQSimplePoSeTest(DashTestFramework):
             force_finish_mnsync(mn.node)
             self.connect_nodes(mn.node.index, 0)
 
+    def sync_blocks_before_jump(self):
+        """Let in-flight blocks finish before a large mocktime jump. Omega times block
+        downloads on mock time (b7c11b02e): a jump past the download timeout (60 s on
+        regtest) while a block is in flight disconnects the peer serving it. Isolated
+        nodes (no connections) are left out."""
+        connected = [node for node in self.nodes if node.getconnectioncount() > 0]
+        if len(connected) > 1:
+            self.sync_blocks(connected)
+
     def reset_probe_timeouts(self):
         # Make sure all masternodes will reconnect/re-probe
+        self.sync_blocks_before_jump()
         self.bump_mocktime(10 * 60 + 1)
         # Sleep a couple of seconds to let mn sync tick to happen
         time.sleep(2)

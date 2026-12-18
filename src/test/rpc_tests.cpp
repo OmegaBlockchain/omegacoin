@@ -338,6 +338,26 @@ BOOST_AUTO_TEST_CASE(rpc_convert_values_generatetoaddress)
 }
 #endif // ENABLE_MINER
 
+// omega-cli must send smsg's options as an object: smsg uses them only if they
+// are one, and ignores a string silently.
+BOOST_AUTO_TEST_CASE(rpc_convert_values_smsg_options)
+{
+    const std::string msgid(56, 'a');
+    UniValue result;
+
+    BOOST_CHECK_NO_THROW(result = RPCConvertValues("smsg", {msgid, "{\"setread\":true,\"encoding\":\"hex\"}"}));
+    BOOST_CHECK_EQUAL(result[0].get_str(), msgid); // msgid stays a string
+    BOOST_REQUIRE(result[1].isObject());
+    BOOST_CHECK(result[1]["setread"].isTrue());
+    BOOST_CHECK_EQUAL(result[1]["encoding"].get_str(), "hex");
+
+    BOOST_CHECK_NO_THROW(result = RPCConvertValues("smsg", {msgid}));
+    BOOST_CHECK_EQUAL(result.size(), 1U);
+
+    // Not JSON: refused by the client instead of being sent as a string.
+    BOOST_CHECK_THROW(RPCConvertValues("smsg", {msgid, "{setread:true"}), std::runtime_error);
+}
+
 BOOST_AUTO_TEST_CASE(rpc_getblockstats_calculate_percentiles_by_size)
 {
     int64_t total_size = 200;

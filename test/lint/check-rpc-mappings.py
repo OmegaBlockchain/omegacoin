@@ -22,6 +22,7 @@ SOURCES = [
     "src/rpc/net.cpp",
     "src/rpc/quorums.cpp",
     "src/rpc/rawtransaction.cpp",
+    "src/smsg/rpcsmessage.cpp",
     "src/wallet/rpcwallet.cpp",
 ]
 # Source file (relative to root) containing conversion mapping

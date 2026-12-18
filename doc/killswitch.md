@@ -397,11 +397,17 @@ reconnection path in both directions.
 | 2 | `topic_index` | topic index writes |
 | 3 | `getmessages` | `smsggetmessages` |
 | 4 | `subscribe` | `smsgsubscribe`, `smsgunsubscribe`, `smsgjoinroom` |
-| 5 | `create` | `smsgcreateroom` |
-| 6 | `room_read` | `smsglistrooms`, `smsggetroominfo` |
+| 5 | `create` | `smsgcreateroom`, `smsgregistername`, `smsgupdatename`, `smsgadminname` |
+| 6 | `room_read` | `smsglistrooms`, `smsggetroominfo`, `smsgnameinfo`, `smsglistnames` |
 
 Bit 7 is reserved: the room index has no catch-up after skipped blocks, so it
-cannot be paused safely.
+cannot be paused safely. For the same reason nothing pauses the room name
+index: bits 5 and 6 stop the name RPCs only, and blocks keep being indexed.
+
+`smsgbucketindex` and `smsgbucketmessages` are reviewed as not killable.
+`smsgbucketmessages` returns stored messages still encrypted, the same bytes
+any SMSG peer receives; the kill for DM relay is the gateway's
+(`GATEWAY` `messages_read`).
 
 ### `ANCHOR` (10104): message anchoring
 

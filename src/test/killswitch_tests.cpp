@@ -269,6 +269,9 @@ static const std::set<std::string>& ReviewedNotKillableRPC()
         "smsgaddaddress", "smsgaddlocaladdress", "smsgaddresses", "smsgbuckets", "smsgdebug", "smsgdisable",
         "smsgenable", "smsggetdifficulty", "smsggetfeerate", "smsggetinfo", "smsggetpubkey", "smsglisttopics",
         "smsglocalkeys", "smsgoptions", "smsgpeers", "smsgremoveaddress", "smsgsetwallet", "smsgzmqpush",
+        // SMSG bucket sync. smsgbucketmessages returns stored messages, still encrypted: the same
+        // bytes any SMSG peer receives. The kill for DM relay is the gateway's (GATEWAY messages_read).
+        "smsgbucketindex", "smsgbucketmessages",
         // Regression test helpers.
         "echo", "echojson", "mockscheduler", "setmocktime", "syncwithvalidationinterfacequeue",
     };
@@ -328,6 +331,13 @@ BOOST_AUTO_TEST_CASE(rpc_table)
     BOOST_CHECK(RpcKillBit("smsgsend", params)->index == bit::SMSG_LOCAL_SEND.index);
     BOOST_CHECK(!RpcKillBit("getblockcount", params));
     BOOST_CHECK(!RpcKillBit("protx", params)); // no subcommand
+    // Room names: write RPCs under ROOMS.create, reads under ROOMS.room_read.
+    for (const char* m : {"smsgregistername", "smsgupdatename", "smsgadminname"}) {
+        BOOST_CHECK_MESSAGE(RpcKillBit(m, params)->index == bit::ROOMS_CREATE.index, m);
+    }
+    for (const char* m : {"smsgnameinfo", "smsglistnames"}) {
+        BOOST_CHECK_MESSAGE(RpcKillBit(m, params)->index == bit::ROOMS_ROOM_READ.index, m);
+    }
 
     UniValue p(UniValue::VARR);
     p.push_back("register_fund");

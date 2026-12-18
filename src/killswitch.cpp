@@ -604,6 +604,12 @@ const std::vector<RpcEntry>& RpcTable()
         {"smsgcreateroom", bit::ROOMS_CREATE},
         {"smsglistrooms", bit::ROOMS_ROOM_READ},
         {"smsggetroominfo", bit::ROOMS_ROOM_READ},
+        // Room names: the RPCs only. Nothing pauses the name index (see reserved ROOMS bit 7).
+        {"smsgregistername", bit::ROOMS_CREATE},
+        {"smsgupdatename", bit::ROOMS_CREATE},
+        {"smsgadminname", bit::ROOMS_CREATE},
+        {"smsgnameinfo", bit::ROOMS_ROOM_READ},
+        {"smsglistnames", bit::ROOMS_ROOM_READ},
         // ANCHOR
         {"anchormsg", bit::ANCHOR_QUEUE},
         {"anchorcommit", bit::ANCHOR_COMMIT},

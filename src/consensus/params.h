@@ -112,6 +112,17 @@ struct Params {
     /** Block height of the one-time phantom-masternode purge (hard-coded proTxHash exclusion).
      *  0 disables the purge. See PHANTOM_MN_REMEDIATION_PLAN.md. */
     int nPhantomPurgeHeight;
+    /** Masternode liveness ban (BuildNewListFromBlock): from nHPMasternodeHeight, a masternode
+     *  with no successful DKG within the lookback is banned. From nMNLivenessLookbackHeight the
+     *  lookback is nMNLivenessLookback blocks, 0 meaning no liveness ban; below it, it is
+     *  nSuperblockCycle / 2, as first released. Bans decide who is paid, which every block is
+     *  checked against: never change the lookback below a height already on the chain. */
+    int nMNLivenessLookback{0};
+    int nMNLivenessLookbackHeight{std::numeric_limits<int>::max()};
+    int MNLivenessLookback(int nHeight) const
+    {
+        return nHeight >= nMNLivenessLookbackHeight ? nMNLivenessLookback : nSuperblockCycle / 2;
+    }
     /** Block height at which peers below FORK_3300000_MIN_PROTO_VERSION are disconnected.
      *  Set below nPhantomPurgeHeight so pre-purge nodes fall off before the split. 0 disables. */
     int nPhantomForkEnforcementHeight;

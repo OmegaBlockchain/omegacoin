@@ -1056,7 +1056,7 @@ bool CDeterministicMNManager::BuildNewListFromBlock(const CBlock& block, const C
     // Banned MNs can be revived by submitting a ProUpServTx once the service is online.
     if (nHeight > ghostParams.nHPMasternodeHeight) {
         const int nLivenessPeriod   = ghostParams.nSuperblockCycle / 4;
-        const int nLivenessLookback = ghostParams.nSuperblockCycle / 2;
+        const int nLivenessLookback = ghostParams.MNLivenessLookback(nHeight); // 0: no liveness ban
         // From the phantom purge fork the new-registration grace is tightened from a full
         // superblock cycle (~30 days) to 1/8 of it, so a newly registered node reaches its
         // first liveness check sooner while still getting a realistic chance to appear in a
@@ -1066,7 +1066,7 @@ bool CDeterministicMNManager::BuildNewListFromBlock(const CBlock& block, const C
         // re-banned before it has had a realistic chance to appear in a DKG.
         const bool fPostPhantomPurge = ghostParams.nPhantomPurgeHeight > 0 && nHeight >= ghostParams.nPhantomPurgeHeight;
         const int nRegistrationGrace = fPostPhantomPurge ? ghostParams.nSuperblockCycle / 8 : ghostParams.nSuperblockCycle;
-        if ((nHeight % nLivenessPeriod) == 0) {
+        if (nLivenessLookback > 0 && (nHeight % nLivenessPeriod) == 0) {
             bool quorumsActive = false;
             newList.ForEachMN(true /* onlyValid */, [&](const auto& dmn) {
                 if (dmn.pdmnState->nPoSeSuccessHeight >= nHeight - nLivenessLookback) {

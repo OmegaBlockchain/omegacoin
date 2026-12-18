@@ -201,6 +201,10 @@ public:
         // The exclusion list (src/evo/phantom_exclusions.h) must also be finalised per
         // Step 1 of PHANTOM_MN_REMEDIATION_PLAN.md before shipping. 0 disables the purge.
         consensus.nPhantomPurgeHeight = 3300000;
+        // Liveness ban lookback: unchanged from the first release (nSuperblockCycle / 2).
+        consensus.nMNLivenessLookback = 17500;
+        consensus.nMNLivenessLookbackHeight = 0;
+        assert(consensus.nMNLivenessLookback == consensus.nSuperblockCycle / 2);
         // The purge height must stay a multiple of the LLMQ_5_3 dkgInterval (24) so the
         // first post-fork DKG cycle starts exactly at the fork with the freshly purged
         // list; a misaligned height wastes the first cycle on a forced null commitment.
@@ -488,6 +492,12 @@ public:
         consensus.nConfidentialSmsgHeight = 100;
         consensus.nHPMasternodeHeight = 100;
         consensus.nPhantomPurgeHeight = 0; // phantom exclusion list is mainnet-only; disabled here
+        // Liveness ban lookback: about two days from nMNLivenessLookbackHeight; below it
+        // nSuperblockCycle / 2 (12 blocks), so that old blocks stay valid on reindex.
+        // TODO(Rob): set nMNLivenessLookbackHeight to a future testnet height. Until then the
+        // old lookback applies at every height.
+        consensus.nMNLivenessLookback = 2880;
+        consensus.nMNLivenessLookbackHeight = std::numeric_limits<int>::max();
         consensus.nPhantomForkEnforcementHeight = 0; // disabled (no purge on this network)
         consensus.nForkEnforcementHeight = 90;
         consensus.MinBIP9WarningHeight = 0;
@@ -992,6 +1002,10 @@ public:
         consensus.nConfidentialSmsgHeight = 1;
         consensus.nHPMasternodeHeight = 1;
         consensus.nPhantomPurgeHeight = 0; // phantom exclusion list is mainnet-only; disabled here
+        // No liveness ban unless -mnlivenesslookback is set: with nSuperblockCycle 10 it would
+        // ban most test masternodes within a few blocks.
+        consensus.nMNLivenessLookback = 0;
+        consensus.nMNLivenessLookbackHeight = 0;
         consensus.nPhantomForkEnforcementHeight = 0; // disabled (no purge on this network)
         consensus.nForkEnforcementHeight = 1;
         consensus.MinBIP9WarningHeight = 0;
@@ -1083,6 +1097,7 @@ public:
         UpdateDIP3ParametersFromArgs(args);
         UpdateDIP8ParametersFromArgs(args);
         UpdateSmsgRoomIndexFloorFromArgs(args);
+        UpdateMNLivenessFromArgs(args);
         UpdateBudgetParametersFromArgs(args);
         UpdatePhantomParametersFromArgs(args);
         UpdateLWMAParametersFromArgs(args);
@@ -1203,6 +1218,9 @@ public:
 
     /** -smsgroomindexfloor (regtest only): the room index floor, to test pruned nodes. */
     void UpdateSmsgRoomIndexFloorFromArgs(const ArgsManager& args);
+
+    /** -mnlivenesslookback (regtest only): enables the masternode liveness ban. */
+    void UpdateMNLivenessFromArgs(const ArgsManager& args);
 
     /**
      * Allows modifying the DIP8 activation height
@@ -1347,6 +1365,18 @@ void CRegTestParams::UpdateSmsgRoomIndexFloorFromArgs(const ArgsManager& args)
     }
     LogPrintf("Setting the SMSG room index floor to %d\n", floor);
     m_smsg_room_index_floor = floor;
+}
+
+void CRegTestParams::UpdateMNLivenessFromArgs(const ArgsManager& args)
+{
+    if (!args.IsArgSet("-mnlivenesslookback")) return;
+    int lookback;
+    if (!ParseInt32(args.GetArg("-mnlivenesslookback", ""), &lookback) || lookback < 0) {
+        throw std::runtime_error(strprintf("Invalid -mnlivenesslookback (%s): must be 0 or more blocks",
+                                           args.GetArg("-mnlivenesslookback", "")));
+    }
+    LogPrintf("Setting the masternode liveness ban lookback to %d (0: off)\n", lookback);
+    consensus.nMNLivenessLookback = lookback;
 }
 
 void CRegTestParams::UpdateDIP3ParametersFromArgs(const ArgsManager& args)

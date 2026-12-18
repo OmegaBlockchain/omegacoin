@@ -15,7 +15,7 @@ from io import BytesIO
 from test_framework.mininode import P2PInterface
 from test_framework.messages import CBlock, CBlockHeader, CCbTx, CMerkleBlock, FromHex, hash256, msg_getmnlistd, \
     QuorumId, ser_uint256
-from test_framework.test_framework import DashTestFramework
+from test_framework.test_framework import DashTestFramework, HIGHPERFORMANCE_MASTERNODE_COLLATERAL
 from test_framework.util import (
     assert_equal, p2p_port, wait_until
 )
@@ -200,7 +200,7 @@ class LLMQHPMNTest(DashTestFramework):
         voting_address = self.nodes[0].getnewaddress()
         reward_address = self.nodes[0].getnewaddress()
 
-        collateral_amount = 4000
+        collateral_amount = HIGHPERFORMANCE_MASTERNODE_COLLATERAL
         outputs = {collateral_address: collateral_amount, funds_address: 1}
         collateral_txid = self.nodes[0].sendmany("", outputs)
         self.wait_for_instantlock(collateral_txid, self.nodes[0])

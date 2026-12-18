@@ -25,6 +25,8 @@
 
 #include <boost/test/unit_test.hpp>
 
+#include <limits>
+
 using SimpleUTXOMap = std::map<COutPoint, std::pair<int, CAmount>>;
 
 static SimpleUTXOMap BuildSimpleUtxoMap(const std::vector<CTransactionRef>& txs)
@@ -846,6 +848,54 @@ BOOST_AUTO_TEST_CASE(verify_db_legacy)
 {
     TestChainDIP3Setup setup;
     FuncVerifyDB(setup);
+}
+
+// Liveness ban lookback (consensus: bans decide who is paid). Mainnet keeps the
+// first release's nSuperblockCycle / 2; testnet changes only from
+// nMNLivenessLookbackHeight, so old blocks stay valid on reindex; devnet keeps the
+// old rule; regtest has no liveness ban unless -mnlivenesslookback is set.
+BOOST_AUTO_TEST_CASE(mn_liveness_lookback_params)
+{
+    const int max = std::numeric_limits<int>::max();
+
+    const auto main = CreateChainParams(CBaseChainParams::MAIN)->GetConsensus();
+    for (const int h : {0, main.nHPMasternodeHeight, main.nHPMasternodeHeight + 1, 3600000, max}) {
+        BOOST_CHECK_EQUAL(main.MNLivenessLookback(h), 17500);
+        BOOST_CHECK_EQUAL(main.MNLivenessLookback(h), main.nSuperblockCycle / 2);
+    }
+
+    auto test = CreateChainParams(CBaseChainParams::TESTNET)->GetConsensus();
+    BOOST_CHECK_EQUAL(test.nMNLivenessLookback, 2880);
+    for (const int h : {0, test.nHPMasternodeHeight, 1000000, max - 1}) {
+        BOOST_CHECK_EQUAL(test.MNLivenessLookback(h), test.nSuperblockCycle / 2); // 12, as released
+    }
+    test.nMNLivenessLookbackHeight = 500000; // once a height is chosen
+    BOOST_CHECK_EQUAL(test.MNLivenessLookback(499999), test.nSuperblockCycle / 2);
+    BOOST_CHECK_EQUAL(test.MNLivenessLookback(500000), 2880);
+    BOOST_CHECK_EQUAL(test.MNLivenessLookback(max), 2880);
+
+    gArgs.SoftSetBoolArg("-devnet", true);
+    const auto dev = CreateChainParams(CBaseChainParams::DEVNET)->GetConsensus();
+    gArgs.ForceRemoveArg("devnet");
+    // Change height INT_MAX: never reached by a block.
+    for (const int h : {0, 1, 1000000, max - 1}) {
+        BOOST_CHECK_EQUAL(dev.MNLivenessLookback(h), dev.nSuperblockCycle / 2);
+    }
+
+    const auto reg = CreateChainParams(CBaseChainParams::REGTEST)->GetConsensus();
+    for (const int h : {0, 1, 1000, max}) {
+        BOOST_CHECK_EQUAL(reg.MNLivenessLookback(h), 0); // off
+    }
+    gArgs.ForceSetArg("-mnlivenesslookback", "30");
+    BOOST_CHECK_EQUAL(CreateChainParams(CBaseChainParams::REGTEST)->GetConsensus().MNLivenessLookback(1), 30);
+    gArgs.ForceSetArg("-mnlivenesslookback", "0");
+    BOOST_CHECK_EQUAL(CreateChainParams(CBaseChainParams::REGTEST)->GetConsensus().MNLivenessLookback(1), 0);
+    for (const char* bad : {"-1", "abc", "", "99999999999"}) {
+        gArgs.ForceSetArg("-mnlivenesslookback", bad);
+        BOOST_CHECK_THROW(CreateChainParams(CBaseChainParams::REGTEST), std::runtime_error);
+    }
+    gArgs.ForceRemoveArg("mnlivenesslookback");
+    BOOST_CHECK_EQUAL(CreateChainParams(CBaseChainParams::REGTEST)->GetConsensus().MNLivenessLookback(1), 0);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

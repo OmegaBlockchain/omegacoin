@@ -211,16 +211,19 @@ Test changes adapting to Omega behaviour, with the commit that introduced it:
   sizes of the orphans it stores, with limits that force eviction.
 
 Masternode tests still failing with the setup change (investigated 18 Dec):
-* `feature_llmq_is_migration` (deterministic) and `feature_llmq_data_recovery`
-  (intermittent): the liveness ban (0056435bd, 1 April 2026, "masternode
-  fix"; consensus, deterministic MN list) bans every masternode not in a
-  successful DKG within nSuperblockCycle/2 blocks, checked every
-  nSuperblockCycle/4, once any quorum is active. Regtest nSuperblockCycle is
-  10 (lookback 5 blocks, check every 2, grace 10), so with 4-member quorums
-  out of 15 most masternodes are banned, including quorum members: 4 of 4
-  InstantSend signing fails. CONSENSUS RISK – REVIEW REQUIRED: the rule is
-  active on testnet from height 100 with nSuperblockCycle 24 (lookback 12
-  blocks). Mainnet: 35000 (lookback 17500). Rob to decide.
+* Liveness ban (0056435bd, consensus): its lookback was nSuperblockCycle / 2,
+  5 blocks on regtest, which banned most test masternodes, including quorum
+  members (`feature_llmq_is_migration`, `feature_llmq_data_recovery`). Fixed
+  (Rob, 18 Dec): own consensus parameter `nMNLivenessLookback` from
+  `nMNLivenessLookbackHeight`, the old rule below it. Mainnet 17,500 from 0
+  (unchanged, asserted equal to 35000 / 2); testnet 2,880 from a future
+  height (TODO(Rob): height; until then unchanged); devnet unchanged; regtest
+  off, `-mnlivenesslookback=<n>` switches it on. New tests:
+  `mn_liveness_lookback_params` (unit) and `feature_llmq_liveness.py`. Both
+  tests above now pass. Still to review: the period (nSuperblockCycle / 4)
+  and the registration grace (nSuperblockCycle, or / 8 after the purge) also
+  scale with the cycle: on testnet a new masternode is checked after 24
+  blocks.
 * `feature_llmq_is_cl_conflicts` (intermittent, passed 2 of 3): on regtest
   V19 and DIP0024 share a 300-block window (upstream params, cee3476e3 and
   644470631) and activate together at 902. Recovered signatures made under
@@ -228,9 +231,13 @@ Masternode tests still failing with the setup change (investigated 18 Dec):
   node that switched, which bans the honest sender ("invalid recSig from
   other node"), and 4 of 4 signing fails. Historical on mainnet and testnet
   (V19 long active).
-* `feature_llmq_hpmn`, `feature_dip3_v19`: HPMN collateral is 10000
-  (b1abfd9a9, 25 March 2026, "fork prep"); the framework registers with 4000
-  (bad-protx-collateral). Awaiting Rob's confirmation; tests unchanged.
+* HPMN collateral 10000 (b1abfd9a9, 25 March 2026, "fork prep"; confirmed
+  by Rob): framework `HIGHPERFORMANCE_MASTERNODE_COLLATERAL` and
+  `feature_llmq_hpmn.py` updated; `feature_dip3_v19` passes.
+  `feature_llmq_hpmn` then fails in `test_hpmn_payments`: an HPMN is paid 10
+  blocks in a row, the test expects 4. HPMN `voting_weight` (consecutive
+  payments) is 10, changed in the same commit. Awaiting Rob's confirmation;
+  test unchanged.
 * `feature_llmq_simplepose` (open): after repair, the isolated masternode
   does not resync. The test's 601 s mocktime jump exceeds the block download
   timeout (60 s on regtest) while a block is in flight from node 0, its only

@@ -20,6 +20,9 @@ What is measured
 * index size on disk, and the room index size for comparison;
 * time to rebuild the name index from scratch.
 
+All measurements are taken on node 0. Node 1 is only there as a peer:
+`smsgregistername` refuses on a node without peers.
+
 `remeasure.py` reuses the datadir the first script left behind: it rebuilds
 the index again (reporting the threshold flushes and their cost) and times
 lookups served from disk in a fresh process.

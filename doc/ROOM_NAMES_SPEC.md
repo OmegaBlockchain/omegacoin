@@ -237,6 +237,12 @@ Every client checks name state at the tip and the mempool before building a
 registration. It also screens the name (§10). A taken or blocked name is
 refused before any fee is paid.
 
+A node that is behind can show an owned name as free. omegad's name RPCs
+therefore refuse to build R, U and A transactions while the node is in
+initial block download, knows a header with more work than its tip, has no
+peers, or has its name index below the tip. Clients that build their own
+transactions apply the same checks.
+
 ### 9.2 Old software
 
 Nodes and apps without this index see each update as a separate room. All

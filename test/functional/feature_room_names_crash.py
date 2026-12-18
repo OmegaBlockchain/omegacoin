@@ -11,6 +11,8 @@ flushed after every block, kill -9 the node before its chainstate flush, and
 restart it:
 
 - the node keeps running (the index never shuts it down);
+- the name shows as free but registering it is refused, as the node is not
+  in sync (no peers yet);
 - the index sees that its position is not on the active chain and
   rebuilds from its start height;
 - after the blocks come back from the peer, every block was applied once:
@@ -19,7 +21,7 @@ restart it:
 """
 
 from test_framework.test_framework import BitcoinTestFramework
-from test_framework.util import assert_equal
+from test_framework.util import assert_equal, assert_raises_rpc_error
 
 LEASE, WINDOW = 200, 20
 
@@ -76,6 +78,8 @@ class RoomNamesCrashTest(BitcoinTestFramework):
         # unclean-shutdown recovery also rewinds up to 20 more blocks).
         assert n0.getblockcount() < flushed_height + 1
         assert_equal(n0.smsgnameinfo("oslo")["state"], "free")
+        # The name shows as free, but the node is not in sync: registering is refused.
+        assert_raises_rpc_error(-9, "has no peers", n0.smsgregistername, "Oslo")
         n0.stderr.seek(0)
         recovery_warning = n0.stderr.read().decode("utf-8").strip()
         assert "did not shut down cleanly" in recovery_warning
@@ -85,6 +89,7 @@ class RoomNamesCrashTest(BitcoinTestFramework):
         self.sync_blocks()
         assert_equal(n0.smsgnameinfo("oslo"), expected)
         assert_equal(n0.smsglistnames({"count": 1000}), n1.smsglistnames({"count": 1000}))
+        assert_raises_rpc_error(-8, "not free (owned)", n0.smsgregistername, "Oslo")
 
         self.log.info("A second clean restart resumes without a rebuild")
         self.stop_node(0, expected_stderr=recovery_warning)

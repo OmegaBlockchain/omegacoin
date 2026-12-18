@@ -3265,6 +3265,35 @@ static void EnsureNameIndexReady()
     }
 }
 
+/**
+ * Name transactions are built from this node's view: a node that is behind can
+ * show an owned name as free, and its fee would be lost. Refuse until it is
+ * connected and in sync: not in initial block download, no known header with
+ * more work than the tip, at least one peer. (The name index being below the
+ * tip is refused by EnsureNameIndexReady and NextNameHeightOrThrow.)
+ */
+static void EnsureNodeInSyncForNames(const JSONRPCRequest& request)
+{
+    {
+        LOCK(cs_main);
+        if (::ChainstateActive().IsInitialBlockDownload()) {
+            throw JSONRPCError(RPC_CLIENT_IN_INITIAL_DOWNLOAD,
+                "Omega Core is still downloading blocks; names it shows as free may be taken. Try again once it is in sync.");
+        }
+        const CBlockIndex* tip = ::ChainActive().Tip();
+        if (!tip || (pindexBestHeader && pindexBestHeader->nChainWork > tip->nChainWork)) {
+            throw JSONRPCError(RPC_CLIENT_IN_INITIAL_DOWNLOAD, strprintf(
+                "Omega Core knows block headers up to height %d but its chain tip is at %d; names it shows as free may be taken. Try again once it is in sync.",
+                pindexBestHeader ? pindexBestHeader->nHeight : -1, tip ? tip->nHeight : -1));
+        }
+    }
+    NodeContext& node = EnsureNodeContext(request.context);
+    if (!node.connman || node.connman->GetNodeCount(CConnman::CONNECTIONS_ALL) == 0) {
+        throw JSONRPCError(RPC_CLIENT_NOT_CONNECTED,
+            "Omega Core has no peers, so it cannot tell whether it is in sync. Try again once it is connected.");
+    }
+}
+
 /** The current record of a name (nullopt if never registered) and the index height. Throws if the index fails meanwhile. */
 static std::optional<roomnames::NameRecord> FindNameOrThrow(const std::string& normalised, int& height)
 {
@@ -3488,6 +3517,10 @@ static void EnsureNameNotInMempool(const JSONRPCRequest& request, const std::str
 static int NextNameHeightOrThrow(int index_height)
 {
     const int tip = WITH_LOCK(cs_main, return ::ChainActive().Height());
+    if (index_height < tip) {
+        throw JSONRPCError(RPC_CLIENT_IN_INITIAL_DOWNLOAD,
+            strprintf("The room name index is at height %d, below the chain tip at %d; try again shortly.", index_height, tip));
+    }
     if (index_height != tip) {
         throw JSONRPCError(RPC_MISC_ERROR, "The chain tip moved while reading the name index; try again.");
     }
@@ -3593,6 +3626,8 @@ static UniValue smsgregistername(const JSONRPCRequest& request)
             "\nRegister a free room name: a room transaction that pays the name fee to the budget\n"
             "and leaves an owner coin for later updates. Never returns a private key.\n"
             "Requires the wallet to be unlocked.\n"
+            "Refused while this node is not in sync: in initial block download, with block headers\n"
+            "ahead of its tip, with no peers, or with the name index below the tip.\n"
             "\nArguments:\n"
             "1. \"name\"           (string, required) The name as it should be displayed.\n"
             "2. flags            (numeric, optional, default=1) 0=private, 1=open, 2=moderated, 3=both.\n"
@@ -3629,6 +3664,7 @@ static UniValue smsgregistername(const JSONRPCRequest& request)
     const CAmount owner_coin = request.params[5].isNull() ? ROOM_OWNER_COIN_DEFAULT : AmountFromValue(request.params[5]);
 
     const roomnames::Params& params = Params().RoomNames();
+    EnsureNodeInSyncForNames(request);
     EnsureNameIndexReady();
     pwallet->BlockUntilSyncedToCurrentChain();
     int height = -1;
@@ -3719,6 +3755,8 @@ static UniValue smsgupdatename(const JSONRPCRequest& request)
             "\nUpdate a name this wallet owns: renew the lease, change flags or retention, or\n"
             "transfer it. Spends the owner coin and leaves a new one for the resulting owner.\n"
             "Requires the wallet to be unlocked.\n"
+            "Refused while this node is not in sync: in initial block download, with block headers\n"
+            "ahead of its tip, with no peers, or with the name index below the tip.\n"
             "\nArguments:\n"
             "1. \"name\"                 (string, required) The name.\n"
             "2. options                (object, required)\n"
@@ -3756,6 +3794,7 @@ static UniValue smsgupdatename(const JSONRPCRequest& request)
     const bool renew = !options["renew"].isNull() && options["renew"].get_bool();
 
     const roomnames::Params& params = Params().RoomNames();
+    EnsureNodeInSyncForNames(request);
     EnsureNameIndexReady();
     pwallet->BlockUntilSyncedToCurrentChain();
     int height = -1;
@@ -3870,6 +3909,8 @@ static UniValue smsgadminname(const JSONRPCRequest& request)
             "Sign it offline with 2 of the 3 admin keys:\n"
             "  PSBT: walletprocesspsbt on each signer, then combinepsbt, finalizepsbt and sendrawtransaction.\n"
             "  Raw:  signrawtransactionwithkey \"hex\" '[\"key\"]' prevtxs on each signer in turn, then sendrawtransaction.\n"
+            "Refused while this node is not in sync: in initial block download, with block headers\n"
+            "ahead of its tip, with no peers, or with the name index below the tip.\n"
             "\nArguments:\n"
             "1. \"name\"           (string, required) The name as it should be displayed.\n"
             "2. \"owner_pubkey\"   (string, required) The new owner key.\n"
@@ -3895,6 +3936,7 @@ static UniValue smsgadminname(const JSONRPCRequest& request)
     const CPubKey owner = ParseOwnerPubKey(request.params[1], "owner_pubkey");
 
     const roomnames::Params& params = Params().RoomNames();
+    EnsureNodeInSyncForNames(request);
     EnsureNameIndexReady();
     pwallet->BlockUntilSyncedToCurrentChain();
     int height = -1;

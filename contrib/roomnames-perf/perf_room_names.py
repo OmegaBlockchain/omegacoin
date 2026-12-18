@@ -43,9 +43,10 @@ class PerfRoomNames(BitcoinTestFramework):
                             help="CSV with a 'name' column and at least 10 000 rows (omega_room_names_10000.csv)")
 
     def set_test_params(self):
-        self.num_nodes = 1
+        # Node 1 is only a peer: name RPCs refuse on a node without peers.
+        self.num_nodes = 2
         self.setup_clean_chain = True
-        self.extra_args = [["-debug=bench", "-maxmempool=1000"]]
+        self.extra_args = [["-debug=bench", "-maxmempool=1000"], ["-maxmempool=1000"]]
         self.rpc_timeout = 600
 
     def skip_test_if_missing_module(self):

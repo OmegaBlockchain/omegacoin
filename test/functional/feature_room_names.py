@@ -49,9 +49,18 @@ def regtest_wif(label):
 
 class RoomNamesTest(BitcoinTestFramework):
     def set_test_params(self):
-        self.num_nodes = 2
+        # Nodes 2 and 3 are plain peers of 0 and 1, so that when 0 and 1 are
+        # partitioned each still has a peer (name RPCs refuse without one).
+        self.num_nodes = 4
         self.setup_clean_chain = True
-        self.extra_args = [[], []]
+        self.extra_args = [[], [], [], []]
+
+    def setup_network(self):
+        self.setup_nodes()
+        self.connect_nodes(0, 1)
+        self.connect_nodes(0, 2)
+        self.connect_nodes(1, 3)
+        self.sync_all()
 
     def skip_test_if_missing_module(self):
         self.skip_if_no_wallet()
@@ -74,11 +83,12 @@ class RoomNamesTest(BitcoinTestFramework):
         return info
 
     def run_test(self):
-        n0, n1 = self.nodes
+        n0, n1 = self.nodes[0], self.nodes[1]
         self.log.info("Mine past DIP0003 and mature coins on both nodes")
         self.mine(n1, 120)
         self.mine(n0, 500)
 
+        self.test_sync_guard()
         self.test_register()
         self.test_duplicate()
         self.test_renew()
@@ -91,8 +101,48 @@ class RoomNamesTest(BitcoinTestFramework):
         self.test_lists()
         self.test_batch()
 
+    def test_sync_guard(self):
+        n0, n1, n2 = self.nodes[0], self.nodes[1], self.nodes[2]
+        pub = n0.getaddressinfo(n0.getnewaddress())["pubkey"]
+        calls = [
+            lambda: n0.smsgregistername("Rome"),
+            lambda: n0.smsgupdatename("rome", {"renew": True}),
+            lambda: n0.smsgadminname("rome", pub),
+        ]
+
+        self.log.info("Sync guard: a known header above the tip")
+        self.disconnect_nodes(0, 1)
+        block = n1.generate(1)[0]
+        assert_equal(n0.submitheader(n1.getblockheader(block, False)), None)
+        for call in calls:
+            assert_raises_rpc_error(-10, "knows block headers up to height %d but its chain tip is at %d"
+                                    % (n1.getblockcount(), n1.getblockcount() - 1), call)
+        assert_equal(n0.smsgnameinfo("rome")["state"], "free")  # reads still work
+        self.connect_nodes(0, 1)
+        self.sync_blocks()
+
+        self.log.info("Sync guard: no peers")
+        self.disconnect_nodes(0, 1)
+        self.disconnect_nodes(0, 2)
+        assert_equal(n0.getconnectioncount(), 0)
+        for call in calls:
+            assert_raises_rpc_error(-9, "has no peers", call)
+        self.connect_nodes(0, 1)
+        self.connect_nodes(0, 2)
+
+        self.log.info("Sync guard: initial block download")
+        tip_time = n2.getblockheader(n2.getbestblockhash())["time"]
+        n2.mocktime = tip_time + 3600
+        self.restart_node(2, ["-maxtipage=60"])
+        assert n2.getblockchaininfo()["initialblockdownload"]
+        assert_raises_rpc_error(-10, "still downloading blocks", n2.smsgregistername, "Rome")
+        n2.mocktime = self.mocktime
+        self.restart_node(2, [])
+        self.connect_nodes(0, 2)
+        self.sync_blocks()
+
     def test_register(self):
-        n0, n1 = self.nodes
+        n0, n1 = self.nodes[0], self.nodes[1]
         self.log.info("Register: refusals, result, state")
         assert_raises_rpc_error(-8, "not eligible", n0.smsgregistername, "café")
         assert_raises_rpc_error(-8, "not eligible", n0.smsgregistername, "two  spaces")
@@ -134,7 +184,7 @@ class RoomNamesTest(BitcoinTestFramework):
         assert_raises_rpc_error(-8, "not free (owned)", n1.smsgregistername, "london")
 
     def test_duplicate(self):
-        n0, n1 = self.nodes
+        n0, n1 = self.nodes[0], self.nodes[1]
         self.log.info("Duplicate registration in the same block range: block order wins")
         self.disconnect_nodes(0, 1)
         first = n0.smsgregistername("Paris")["txid"]
@@ -150,7 +200,7 @@ class RoomNamesTest(BitcoinTestFramework):
         self.paris = first
 
     def test_renew(self):
-        n0, n1 = self.nodes
+        n0, n1 = self.nodes[0], self.nodes[1]
         self.log.info("Renew: refused before the window, accepted in it")
         expiry = self.london_reg + LEASE
         self.mine_until(expiry - WINDOW - 2)  # next block is E - W - 1
@@ -170,7 +220,7 @@ class RoomNamesTest(BitcoinTestFramework):
         assert_equal(room["owns_name"], False)
 
     def test_transfer(self):
-        n0, n1 = self.nodes
+        n0, n1 = self.nodes[0], self.nodes[1]
         self.log.info("Transfer to node 1's key; node 1 updates the name")
         new_owner = self.pubkey(n1)
         assert_raises_rpc_error(-4, "owner key of this name is not in this wallet", n1.smsgupdatename, "london", {"flags": 3})
@@ -189,7 +239,7 @@ class RoomNamesTest(BitcoinTestFramework):
         assert_equal((info["flags"], info["retention_days"], info["owner_pubkey"]), (3, 7, new_owner))
 
     def test_lapse_and_reregister(self):
-        n0, n1 = self.nodes
+        n0, n1 = self.nodes[0], self.nodes[1]
         self.log.info("Lapse, then re-registration by node 1")
         rome = n0.smsgnameinfo("rome")
         self.mine_until(rome["expiry"])
@@ -204,7 +254,7 @@ class RoomNamesTest(BitcoinTestFramework):
         assert_equal((old["kind"], old["owns_name"]), ("room", False))
 
     def test_admin_override(self):
-        n0, n1 = self.nodes
+        n0, n1 = self.nodes[0], self.nodes[1]
         self.log.info("Admin override, 2 of 3 keys")
         ms = n0.createmultisig(2, ADMIN_PUBKEYS)
         assert_raises_rpc_error(-4, "watches no confirmed output to the admin script", n0.smsgadminname, "london", self.pubkey(n0))
@@ -249,7 +299,7 @@ class RoomNamesTest(BitcoinTestFramework):
         assert_equal(n0.smsggetroominfo(self.paris)["owns_name"], False)
 
     def test_reorg(self):
-        n0, n1 = self.nodes
+        n0, n1 = self.nodes[0], self.nodes[1]
         self.log.info("Reorg across a registration and a renewal")
         self.disconnect_nodes(0, 1)
         start = n0.getblockcount()
@@ -272,7 +322,7 @@ class RoomNamesTest(BitcoinTestFramework):
         assert_equal(n0.smsglistnames({"count": 1000}), n1.smsglistnames({"count": 1000}))
 
     def test_owner_coins(self):
-        n0, n1 = self.nodes
+        n0, n1 = self.nodes[0], self.nodes[1]
         self.log.info("Owner coins stay out of automatic coin selection")
         n1.createwallet("w2")
         w2 = n1.get_wallet_rpc("w2")
@@ -305,14 +355,16 @@ class RoomNamesTest(BitcoinTestFramework):
         normal = n0.getnewaddress("normal")
         self.restart_node(0, ["-smsgsaddnewkeys=1"])
         self.connect_nodes(0, 1)
+        self.connect_nodes(0, 2)
         keys = [k["address"] for k in n0.smsglocalkeys()["wallet_keys"]]
         assert normal in keys
         assert r["owner_address"] not in keys
         self.restart_node(0, [])
         self.connect_nodes(0, 1)
+        self.connect_nodes(0, 2)
 
     def test_lists(self):
-        n0, n1 = self.nodes
+        n0, n1 = self.nodes[0], self.nodes[1]
         self.log.info("smsglistnames paging and filters; smsglistrooms include_updates")
         full = n0.smsglistnames({"count": 1000})
         assert_equal(full["height"], n0.getblockcount())
@@ -346,7 +398,7 @@ class RoomNamesTest(BitcoinTestFramework):
         assert_equal(n1.smsglistrooms(include_updates=True), all_rooms)
 
     def test_batch(self):
-        n0, n1 = self.nodes
+        n0, n1 = self.nodes[0], self.nodes[1]
         self.log.info("100 registrations from one wallet: mempool chain limit")
         n1.createwallet("batch")
         w = n1.get_wallet_rpc("batch")

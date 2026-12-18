@@ -423,7 +423,9 @@ Names, leases and ownership follow `doc/ROOM_NAMES_SPEC.md`. The state comes
 from the room name index (`indexes/smsgnameindex`); clients never compute it
 themselves. Names are case-insensitive, and `-` and `_` count as spaces. Room
 names can hold any bytes: escape them before display. No RPC returns a private
-key.
+key. `smsgregistername`, `smsgupdatename` and `smsgadminname` refuse while the
+node is not in sync: in initial block download, with headers ahead of the tip,
+with no peers, or with the name index below the tip.
 
 | Command | Arguments | Description |
 |---------|-----------|-------------|

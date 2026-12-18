@@ -1,7 +1,8 @@
 # Room names (for the next release notes)
 
-To be merged into the release notes of the first version after 0.21.1 that
-ships room names.
+To be merged into the release notes of the next release (after 0.21.1).
+Room names ship there inactive on mainnet; activation (height 3,600,000 and the
+real budget and admin scripts) follows as its own small release.
 
 Room names add unique, leased names to on-chain messaging rooms. **They change
 no consensus rule**: name ownership is an index over the existing room
@@ -35,6 +36,12 @@ regtest, names are active from height 1.
 Before sending, each of these checks the transaction it built against the
 name rules for the next block, and sends nothing if it would not do what was
 asked. No RPC returns a private key.
+
+They also refuse while the node is not in sync, because a node that is behind
+can show an owned name as free, and the fee would be lost. They refuse in
+initial block download, when the node knows block headers with more work than
+its tip, when it has no peers, and while the name index is below the tip.
+`smsgnameinfo` and `smsglistnames` still answer, at the `height` they report.
 
 ## Changed RPCs
 

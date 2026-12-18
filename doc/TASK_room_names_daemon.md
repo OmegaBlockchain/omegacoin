@@ -161,6 +161,7 @@ separate task after step 7, in this order.
 | `descriptor_tests/descriptor_test` | Same cause: Dash private key format in the test vectors. |
 | `block_reward_reallocation_tests` | Expects Dash block rewards; needs Omega's real rewards. |
 | `denialofservice_tests/DoS_mapOrphans` | Assumes transactions of about 200 bytes when testing orphan eviction by size. |
+| `rpc_tests/rpc_rawsign` | Dash mainnet P2SH address (`7…`, prefix 16) in the test; Omega mainnet uses 15. Fails when run on its own (`--run_test=rpc_tests`) but passes in the full run: order-dependent, cause not yet investigated. Found in step 7; no test, setup or prefix change since `dcbd2dd`. |
 | `checkdatasig_tests/checkdatasig_test` | `da61ce0` skipped `CheckPubKeyEncoding` for an empty signature (mempool only: STRICTENC is not a block flag). **Fixed** in a separate commit, with a Schnorr regression test. |
 
 Functional: `feature_dip0020_activation.py` expects DIP0020 opcodes to be
@@ -252,3 +253,16 @@ fee values), and `test/lint/check-rpc-mappings.py` (does not parse
 * Next, after step 7, two separate tasks: (1) one prune lock shared by both
   indexes, with `SmsgRoomIndex` skipping blocks below its floor; (2) the
   existing test failures (§9).
+
+14. Decisions (Rob, review of step 7, 17 December 2026)
+-----------------------------------------------------
+
+* Sync guard: `smsgregistername`, `smsgupdatename` and `smsgadminname`
+  refuse while the node is in initial block download, has no peers, knows a
+  header with more work than its tip, or while the name index is below the
+  tip. Tested in `feature_room_names.py` (each condition) and
+  `feature_room_names_crash.py` (refused right after the crash restart).
+* Release: room names go into the next release, inactive on mainnet. The
+  activating change (3,600,000 and the real scripts) is its own small release
+  later.
+* OD-02, and the testnet scripts and tip, will come from Rob.

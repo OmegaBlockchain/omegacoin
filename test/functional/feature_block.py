@@ -71,7 +71,7 @@ class CBrokenBlock(CBlock):
         return super().serialize()
 
 
-DUPLICATE_COINBASE_SCRIPT_SIG = b'\x01\x78'  # Valid for block at height 120
+DUPLICATE_COINBASE_SCRIPT_SIG = b'\x01\x79'  # Valid for block at height 121
 
 
 class FullBlockTest(BitcoinTestFramework):
@@ -102,6 +102,12 @@ class FullBlockTest(BitcoinTestFramework):
         self.genesis_hash = int(self.nodes[0].getbestblockhash(), 16)
         self.block_heights[self.genesis_hash] = 0
         self.spendable_outputs = []
+
+        # Omega: block 1 pays the 580,000 premine, so a duplicate of its coinbase could never
+        # match b61's (regular subsidy). Mine one plain block first; dup_cb is then block 2
+        # and its duplicate b61 is block 121, hence DUPLICATE_COINBASE_SCRIPT_SIG pushes 121.
+        b_premine = self.next_block('premine')
+        self.send_blocks([b_premine])
 
         # Create a new block
         b_dup_cb = self.next_block('dup_cb')

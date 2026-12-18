@@ -172,14 +172,89 @@ them from `nSchnorrHeight`. The functional tests need the `dash_hash` module
 Also: the `depends` libevent no longer links against the current glibc
 (`sysctl`); builds currently use the system libraries.
 
-`rpc_blockchain.py` (fails in `_test_getblockheader`, called at line 64,
-before its pruning checks) and `p2p_node_network_limited.py` (line 47,
-`wait_until` times out) fail the same way on the guix build: found in the
-prune lock task, not investigated yet.
+Fixed in the test-fix task (test code only; all failed the same way on the
+guix build):
+* Framework `MY_VERSION` 70228 was below `MIN_PEER_PROTO_VERSION` (70232,
+  raised in 671ef20b6), so the node disconnected every mininode peer. Now
+  70232, still below `MIN_SMSG_PROTO_VERSION`. Fixes `rpc_blockchain.py`
+  (waitforblockheight), `p2p_node_network_limited.py`, `p2p_blockfilters.py`
+  and other p2p tests.
+* `feature_pruning.py` (extended): the large blocks paid Bitcoin's subsidy
+  (bad-cb-amount), so the chain stayed at 17 MiB. They now pay 0 (the output
+  is unspendable) and `submitblock` results are checked.
+* `rpc_blockchain.py`: `gettxoutsetinfo` total is Omega's (581838.484848).
+* `p2p_node_network_limited.py`: Omega also advertises `NODE_SMSG` (1 << 24).
+* `feature_txindex.py`: expects the coinbase value less the fee, not 50.
 
-Extended `feature_pruning.py` also fails before this task (found in the
-prune lock task, identical on the guix build): its "big blockchain" is
-17 MiB instead of over 550 MiB, so `blk00000.dat` is never due for pruning.
+Test changes adapting to Omega behaviour, with the commit that introduced it:
+* Subsidy and premine (f3b1b68f5, 4 March 2026, "omega blockchain
+  customisation"; confirmed by Rob with the `rpc_blockchain.py` total):
+  `create_coinbase` pays `get_regtest_block_subsidy` (a port of
+  `GetBlockSubsidy`, matches the node at heights 1-1200); amounts in
+  `rpc_blockchain.py`, `feature_txindex.py`, `p2p_invalid_tx.py` (orphan
+  amounts scaled to the 10-coin coinbase) and `p2p_blocksonly.py` (block 1
+  pays the premine).
+* `MIN_PEER_PROTO_VERSION` 70232 (671ef20b6, 10 May 2026): framework
+  `MY_VERSION` (confirmed).
+* `NODE_SMSG` advertised (acb6f067e, 21 March 2026):
+  `p2p_node_network_limited.py` (confirmed).
+
+* `masternodelist status` reports `WAITING_CONFIRMATION` while a
+  masternode's confirmedHash is null (65a3e6419, 27 March 2026; confirmed
+  by Rob: only the status string). DashTestFramework setup now mines until
+  every masternode is confirmed (at most 5 blocks): 15 of the 23 masternode
+  tests pass, none regresses. Still failing: feature_dip3_v19,
+  feature_llmq_data_recovery, feature_llmq_hpmn, feature_llmq_is_cl_conflicts,
+  feature_llmq_is_migration, feature_llmq_simplepose, rpc_net.
+* Orphan pool limited by bytes, not count (b7c11b02e, 11 May 2026;
+  confirmed): `DoS_mapOrphans` now checks the byte-limit bounds using the
+  sizes of the orphans it stores, with limits that force eviction.
+
+Masternode tests still failing with the setup change (investigated 18 Dec):
+* `feature_llmq_is_migration` (deterministic) and `feature_llmq_data_recovery`
+  (intermittent): the liveness ban (0056435bd, 1 April 2026, "masternode
+  fix"; consensus, deterministic MN list) bans every masternode not in a
+  successful DKG within nSuperblockCycle/2 blocks, checked every
+  nSuperblockCycle/4, once any quorum is active. Regtest nSuperblockCycle is
+  10 (lookback 5 blocks, check every 2, grace 10), so with 4-member quorums
+  out of 15 most masternodes are banned, including quorum members: 4 of 4
+  InstantSend signing fails. CONSENSUS RISK – REVIEW REQUIRED: the rule is
+  active on testnet from height 100 with nSuperblockCycle 24 (lookback 12
+  blocks). Mainnet: 35000 (lookback 17500). Rob to decide.
+* `feature_llmq_is_cl_conflicts` (intermittent, passed 2 of 3): on regtest
+  V19 and DIP0024 share a 300-block window (upstream params, cee3476e3 and
+  644470631) and activate together at 902. Recovered signatures made under
+  the legacy BLS scheme just before the switch fail batch verification on a
+  node that switched, which bans the honest sender ("invalid recSig from
+  other node"), and 4 of 4 signing fails. Historical on mainnet and testnet
+  (V19 long active).
+* `feature_llmq_hpmn`, `feature_dip3_v19`: HPMN collateral is 10000
+  (b1abfd9a9, 25 March 2026, "fork prep"); the framework registers with 4000
+  (bad-protx-collateral). Awaiting Rob's confirmation; tests unchanged.
+* `feature_llmq_simplepose` (open): after repair, the isolated masternode
+  does not resync. The test's 601 s mocktime jump exceeds the block download
+  timeout (60 s on regtest) while a block is in flight from node 0, its only
+  full-relay peer, which is then disconnected. It was requesting one block
+  per round trip. Part of the timeout code is from b7c11b02e; not yet known
+  whether the rewrite changed this.
+* `rpc_net`: passes alone; the failure was an RPC port clash in parallel
+  runs.
+
+p2p tests hidden from 671ef20b6 (10 May) until the `MY_VERSION` fix: the
+block sync and relay ones (p2p_invalid_block, p2p_unrequested_blocks,
+p2p_sendheaders, p2p_sendheaders_compressed, p2p_compactblocks,
+p2p_fingerprint, p2p_blocksonly, p2p_invalid_tx) now pass; each failed
+only because of the subsidy or premine. No node bug found. They are the
+first functional coverage of the b7c11b02e sync rewrite (11 May), which
+came a day after the tests stopped connecting. p2p_instantsend and
+p2p_quorum_data pass with the `WAITING_CONFIRMATION` setup change.
+
+No p2p functional coverage of SMSG relay: test peers connect at 70232,
+below `MIN_SMSG_PROTO_VERSION` (70234), so the node never sends them SMSG
+messages and the framework has no SMSG message types.
+`feature_killswitch.py` connects one peer at 70236 but ignores every SMSG
+message. Only node-to-node tests (for example `feature_room_names.py`)
+exercise SMSG between peers.
 
 Also failing before this task (found in step 5, identical on the guix
 build of `dcbd2dd`), added to the same separate task: functional
@@ -314,3 +389,32 @@ fee values), and `test/lint/check-rpc-mappings.py` (does not parse
   due for automatic pruning, the node flushes in full (at most once per
   check), so the indexes commit and the next check prunes; otherwise
   pruning could stall until the next cache or daily flush.
+
+16. Index sync commit position (Rob, 18 December 2026, own commit)
+-----------------------------------------------------------------
+
+* `BaseIndex::ThreadSync` saved its position periodically (the first time
+  at once) as the block it was about to read, before reading and writing
+  it. A crash in between skipped that block for good: its rooms were
+  missing from `smsglistrooms` until the next rebuild, and nothing reported
+  it. It now saves the last block written (`pindex->pprev`), and nothing
+  before the first block.
+* Same cause nearby: `CommitInternal` with nothing indexed wrote
+  `GetLocator(nullptr)`, which is the chain tip's locator. An index stopped
+  as its initial sync started then believed it held the whole chain. It now
+  writes an empty locator. This affects every `BaseIndex` (txindex, block
+  filter index, room index).
+* Tests: `room_index_sync_saves_only_written_blocks` and
+  `index_stopped_before_first_block_saves_nothing`.
+* Repair (Rob): the room index has a format version (`'V'`, 1). An index
+  without it is rebuilt once at start-up, in place: rooms and position
+  erased and the version written in one synced batch. Any other version is
+  rebuilt too, as the name index does. On a pruned node missing blocks from
+  the floor, the old index is kept with a warning (a rebuild would disable
+  it), unversioned, so the check repeats until `-reindex`. txindex and the
+  block filter index are not rebuilt; the release notes say how to rebuild
+  them by hand. Tests: `room_index_upgrade_rebuilds_once`,
+  `room_index_unknown_version_rebuilds`,
+  `room_index_upgrade_keeps_index_when_pruned`; also checked by upgrading a
+  regtest data directory from the guix 0.21.1 binary (one rebuild, room
+  kept, none at the next start).

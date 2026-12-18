@@ -105,6 +105,24 @@ name: rooms can carry any bytes.
 
 ## Other changes
 
+- **Index initial sync saved its position one block ahead.** During the
+  first build of an index, the periodic save recorded the block about to be
+  read instead of the last one written. A crash in between left that block
+  out of the index for good, without any error. An index stopped before its
+  first block also recorded the chain tip as its position. Both are fixed for
+  every index (room index, `-txindex`, `-blockfilterindex`).
+  - **The room index rebuilds once on upgrade** (format version 1; under a
+    second on mainnet), which restores any room it skipped. On a pruned node
+    whose blocks from the floor are gone, it keeps the old index and logs a
+    warning at each start; restart with `-reindex` to rebuild it.
+  - **`-txindex` and `-blockfilterindex` are not rebuilt.** Only an index
+    built from scratch and interrupted by a crash can be affected. If
+    `getrawtransaction` reports a confirmed transaction as not found, or
+    `getblockfilter` fails for a block on the active chain: stop the node,
+    delete `indexes/txindex` (or `indexes/blockfilter/basic`) from the data
+    directory, and start it again. The index rebuilds from genesis in the
+    background. Neither index can run on a pruned node, so the blocks are
+    always there.
 - Mempool policy: for `OP_CHECKDATASIG` with an empty signature, the public
   key encoding is checked again under `STRICTENC`, as before `da61ce0`. Block
   validation is unchanged.
@@ -112,6 +130,7 @@ name: rooms can carry any bytes.
 ## Operator notes
 
 - No reindex, no wallet upgrade and no configuration change is required.
+  The room index rebuilds itself once at the first start (see above).
 - `-debug=bench` logs the name index's time per block that holds room
   transactions, and per flush.
 - For services that register many names, such as RoomService:

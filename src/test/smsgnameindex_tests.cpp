@@ -5,6 +5,7 @@
 // Name index integration (doc/TASK_room_names_daemon.md RD-03, RD-04, step 4):
 // sync, reorg rewind, restart consistency, failure isolation, chain params.
 
+#include <index/base.h>
 #include <index/smsgnameindex.h>
 #include <index/smsgroomindex.h>
 
@@ -30,6 +31,7 @@
 
 #include <boost/test/unit_test.hpp>
 
+#include <atomic>
 #include <limits>
 #include <memory>
 #include <string>
@@ -987,6 +989,220 @@ BOOST_AUTO_TEST_CASE(automatic_pruning_does_not_stall_behind_index_locks)
     names.reset();
     SyncWithValidationInterfaceQueue();
     nPruneTarget = saved_target;
+}
+
+// The initial sync saves its position periodically (the first time at once).
+// It must save the last block written, never the block it is about to read:
+// otherwise a crash between the two skips that block's rooms for good. The
+// unreadable block below leaves the index exactly as such a crash would.
+BOOST_AUTO_TEST_CASE(room_index_sync_saves_only_written_blocks)
+{
+    {
+        SmsgRoomIndex rooms(1 << 20, false, true);
+        rooms.Start();
+        SyncRoomIndex(rooms);
+        ::ChainstateActive().ForceFlushStateToDisk();
+        SyncWithValidationInterfaceQueue();
+        rooms.Stop();
+        SyncWithValidationInterfaceQueue();
+    }
+    // Saved at A. B holds a room; the index has not seen B or C.
+    const CMutableTransaction rome = RoomTx("Rome", alice, FEE);
+    Mine({rome});
+    Mine();
+
+    CBlockIndex* b;
+    int saved_file;
+    unsigned int saved_pos;
+    {
+        LOCK(cs_main);
+        b = ::ChainActive()[::ChainActive().Height() - 1];
+        const CBlockIndex* c = ::ChainActive().Tip();
+        saved_file = b->nFile;
+        saved_pos = b->nDataPos;
+        b->nFile = c->nFile;
+        b->nDataPos = c->nDataPos;
+    }
+    {
+        // Resumes from A: saves its position, then cannot read B and stops.
+        SmsgRoomIndex rooms(1 << 20, false, false);
+        rooms.Start();
+        const int64_t start = GetTimeMillis();
+        while (!rooms.IsFailed()) {
+            BOOST_REQUIRE(start + 10000 > GetTimeMillis());
+            UninterruptibleSleep(std::chrono::milliseconds{50});
+        }
+        rooms.Stop();
+        SyncWithValidationInterfaceQueue();
+    }
+    {
+        LOCK(cs_main);
+        b->nFile = saved_file;
+        b->nDataPos = saved_pos;
+    }
+    // Next start: resumes from what is on disk, which must be before B.
+    SmsgRoomIndex rooms(1 << 20, false, false);
+    rooms.Start();
+    SyncRoomIndex(rooms);
+    SmsgRoomIndexEntry entry;
+    BOOST_CHECK_MESSAGE(rooms.FindRoom(rome.GetHash(), entry), "the room in block B was skipped");
+    BOOST_CHECK_EQUAL(entry.nHeight, b->nHeight);
+    BOOST_CHECK(!ShutdownRequested());
+    rooms.Stop();
+    SyncWithValidationInterfaceQueue();
+}
+
+/** A minimal index that counts the blocks written to it (no floor, no lock). */
+class CountingIndex final : public BaseIndex
+{
+    const std::unique_ptr<DB> m_db;
+
+protected:
+    bool WriteBlock(const CBlock&, const CBlockIndex*) override
+    {
+        ++written;
+        return true;
+    }
+    BaseIndex::DB& GetDB() const override { return *m_db; }
+    const char* GetName() const override { return "countingindex"; }
+
+public:
+    std::atomic<int> written{0};
+    explicit CountingIndex(bool wipe)
+        : m_db(new DB(GetDataDir() / "indexes" / "countingindex", 1 << 20, false, wipe)) {}
+    ~CountingIndex() override
+    {
+        Interrupt();
+        Stop();
+    }
+};
+
+// Stopped before writing its first block, an index must save "nothing
+// indexed", not the chain tip (GetLocator(nullptr) gives the tip's).
+BOOST_AUTO_TEST_CASE(index_stopped_before_first_block_saves_nothing)
+{
+    {
+        CountingIndex index(true);
+        index.Interrupt(); // a shutdown as the initial sync starts
+        index.Start();
+        index.Stop();
+        BOOST_CHECK_EQUAL(index.written.load(), 0);
+    }
+    CountingIndex index(false);
+    index.Start();
+    const int64_t start = GetTimeMillis();
+    while (!index.BlockUntilSyncedToCurrentChain()) {
+        BOOST_REQUIRE(start + 10000 > GetTimeMillis());
+        UninterruptibleSleep(std::chrono::milliseconds{50});
+    }
+    BOOST_CHECK_EQUAL(index.written.load(), TipHeight() + 1); // every block, genesis included
+    index.Stop();
+    SyncWithValidationInterfaceQueue();
+}
+
+namespace {
+/** Opens the room index database directly (the index must be stopped). */
+std::unique_ptr<CDBWrapper> OpenRoomDB()
+{
+    return std::make_unique<CDBWrapper>(GetDataDir() / "indexes" / "smsgroomindex", 1 << 20, false, false);
+}
+
+/** Builds the room index from scratch, then stops it. */
+void BuildRoomIndex()
+{
+    SmsgRoomIndex rooms(1 << 20, false, true);
+    rooms.Start();
+    SyncRoomIndex(rooms);
+    rooms.Stop();
+    SyncWithValidationInterfaceQueue();
+}
+
+bool StartAndFind(const uint256& txid, bool* failed = nullptr)
+{
+    SmsgRoomIndex rooms(1 << 20, false, false);
+    rooms.Start();
+    SyncRoomIndex(rooms);
+    SmsgRoomIndexEntry entry;
+    const bool found = rooms.FindRoom(txid, entry);
+    if (failed) *failed = rooms.IsFailed();
+    rooms.Stop();
+    SyncWithValidationInterfaceQueue();
+    return found;
+}
+} // namespace
+
+// An index without the current format version (built before the sync commit
+// fix) is rebuilt once on upgrade, which restores a room it skipped.
+BOOST_AUTO_TEST_CASE(room_index_upgrade_rebuilds_once)
+{
+    const CMutableTransaction rome = RoomTx("Rome", alice, FEE);
+    Mine({rome});
+    BuildRoomIndex();
+    uint32_t version = 0;
+    {
+        auto db = OpenRoomDB();
+        BOOST_REQUIRE(db->Read('V', version)); // a new index carries the version
+        BOOST_CHECK_EQUAL(version, SmsgRoomIndex::CURRENT_VERSION);
+        // An old index that missed Rome: no version, no entry.
+        db->Erase(std::make_pair('R', rome.GetHash()), true);
+        db->Erase('V', true);
+    }
+    BOOST_CHECK(StartAndFind(rome.GetHash()));
+    {
+        auto db = OpenRoomDB();
+        version = 0;
+        BOOST_CHECK(db->Read('V', version));
+        BOOST_CHECK_EQUAL(version, SmsgRoomIndex::CURRENT_VERSION);
+        // Current version: the next start must not rebuild.
+        db->Erase(std::make_pair('R', rome.GetHash()), true);
+    }
+    BOOST_CHECK(!StartAndFind(rome.GetHash()));
+}
+
+// A newer (unknown) version is rebuilt too, as the name index does.
+BOOST_AUTO_TEST_CASE(room_index_unknown_version_rebuilds)
+{
+    const CMutableTransaction rome = RoomTx("Rome", alice, FEE);
+    Mine({rome});
+    BuildRoomIndex();
+    {
+        auto db = OpenRoomDB();
+        db->Erase(std::make_pair('R', rome.GetHash()), true);
+        db->Write('V', SmsgRoomIndex::CURRENT_VERSION + 1, true);
+    }
+    BOOST_CHECK(StartAndFind(rome.GetHash()));
+}
+
+// On a pruned node a rebuild would disable the index: the old one is kept,
+// unversioned, so the check repeats at every start until -reindex.
+BOOST_AUTO_TEST_CASE(room_index_upgrade_keeps_index_when_pruned)
+{
+    const CMutableTransaction rome = RoomTx("Rome", alice, FEE);
+    Mine({rome});
+    Mine();
+    BuildRoomIndex();
+    {
+        auto db = OpenRoomDB();
+        db->Erase('V', true);
+    }
+    CBlockIndex* pruned;
+    {
+        LOCK(cs_main);
+        pruned = ::ChainActive()[::ChainActive().Height() - 1]; // Rome's block
+        BOOST_REQUIRE(pruned->nStatus & BLOCK_HAVE_DATA);
+        pruned->nStatus &= ~BLOCK_HAVE_DATA;
+    }
+    bool failed = true;
+    const bool found = StartAndFind(rome.GetHash(), &failed);
+    {
+        LOCK(cs_main);
+        pruned->nStatus |= BLOCK_HAVE_DATA;
+    }
+    BOOST_CHECK(found);
+    BOOST_CHECK(!failed);
+    BOOST_CHECK(!ShutdownRequested());
+    uint32_t version = 0;
+    BOOST_CHECK(!OpenRoomDB()->Read('V', version));
 }
 
 BOOST_AUTO_TEST_SUITE_END()

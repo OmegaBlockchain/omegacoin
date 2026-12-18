@@ -55,6 +55,9 @@ protected:
 
     const char* GetName() const override { return "smsgroomindex"; }
 
+    /// Rebuilds the index once if its format version is not CURRENT_VERSION.
+    bool Init() override;
+
     /// No rooms exist below the floor (chainparams): those blocks are skipped
     /// and may be pruned.
     int SkipBelowHeight() const override;
@@ -63,6 +66,14 @@ protected:
     bool HandleSyncReadFailure(const CBlockIndex* pindex) override;
 
 public:
+    /**
+     * Format version, stored under 'V'. Change it only when old entries must
+     * go: every node rebuilds the index on upgrade. Prefer migrating in place.
+     * 1: first versioned format. Indexes without it may have skipped one
+     *    block's rooms (initial sync saved its position one block ahead).
+     */
+    static constexpr uint32_t CURRENT_VERSION = 1;
+
     explicit SmsgRoomIndex(size_t n_cache_size, bool f_memory = false, bool f_wipe = false);
     virtual ~SmsgRoomIndex() override;
 

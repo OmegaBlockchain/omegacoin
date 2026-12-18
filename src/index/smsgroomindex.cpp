@@ -11,7 +11,10 @@
 #include <util/system.h>
 #include <validation.h>
 
+#include <algorithm>
+
 constexpr char DB_SMSGROOM = 'R';
+constexpr char DB_VERSION = 'V';
 
 std::unique_ptr<SmsgRoomIndex> g_smsgroomindex;
 
@@ -23,6 +26,9 @@ public:
     bool WriteRoom(const uint256& txid, const SmsgRoomIndexEntry& entry);
     bool ReadRoom(const uint256& txid, SmsgRoomIndexEntry& entry) const;
     bool ListAllRooms(std::vector<std::pair<uint256, SmsgRoomIndexEntry>>& rooms);
+    /// Erases every room, the saved position and writes CURRENT_VERSION, in
+    /// one synced batch. Throws dbwrapper_error on failure.
+    void ResetToCurrentVersion();
 };
 
 SmsgRoomIndex::DB::DB(size_t n_cache_size, bool f_memory, bool f_wipe) :
@@ -57,6 +63,54 @@ bool SmsgRoomIndex::DB::ListAllRooms(std::vector<std::pair<uint256, SmsgRoomInde
         cursor->Next();
     }
     return true;
+}
+
+void SmsgRoomIndex::DB::ResetToCurrentVersion()
+{
+    CDBBatch batch(*this);
+    std::unique_ptr<CDBIterator> cursor(NewIterator());
+    std::pair<char, uint256> key;
+    for (cursor->Seek(std::make_pair(DB_SMSGROOM, uint256())); cursor->Valid(); cursor->Next()) {
+        if (!cursor->GetKey(key) || key.first != DB_SMSGROOM) break;
+        batch.Erase(key);
+    }
+    WriteBestBlock(batch, CBlockLocator{});
+    batch.Write(DB_VERSION, SmsgRoomIndex::CURRENT_VERSION);
+    WriteBatch(batch, true);
+}
+
+bool SmsgRoomIndex::Init()
+{
+    uint32_t version = 0;
+    if (!m_db->Read(DB_VERSION, version) || version != CURRENT_VERSION) {
+        CBlockLocator saved;
+        const bool has_data = m_db->ReadBestBlock(saved) && !saved.IsNull();
+        bool blocks_available = true;
+        if (has_data) {
+            LOCK(cs_main);
+            const CBlockIndex* tip = ::ChainActive().Tip();
+            for (int h = std::max(0, SkipBelowHeight()); tip && h <= tip->nHeight; ++h) {
+                if (!(::ChainActive()[h]->nStatus & BLOCK_HAVE_DATA)) {
+                    blocks_available = false;
+                    break;
+                }
+            }
+        }
+        if (!has_data || blocks_available) {
+            if (has_data) {
+                LogPrintf("%s: format version %u, current %u: rebuilding the index from height %d\n",
+                          GetName(), version, CURRENT_VERSION, SkipBelowHeight());
+            }
+            m_db->ResetToCurrentVersion();
+        } else {
+            // Pruned: a rebuild would disable the index. Keep the old one, and
+            // keep its version so that this check runs at every start.
+            LogPrintf("%s: WARNING: format version %u, current %u, but blocks from height %d are pruned: "
+                      "keeping the old index, which may lack some rooms. Restart with -reindex to rebuild it.\n",
+                      GetName(), version, CURRENT_VERSION, SkipBelowHeight());
+        }
+    }
+    return BaseIndex::Init();
 }
 
 SmsgRoomIndex::SmsgRoomIndex(size_t n_cache_size, bool f_memory, bool f_wipe)

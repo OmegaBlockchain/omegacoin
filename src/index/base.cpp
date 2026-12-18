@@ -144,10 +144,16 @@ void BaseIndex::ThreadSync()
             }
 
             if (last_locator_write_time + SYNC_LOCATOR_WRITE_INTERVAL < current_time) {
-                m_best_block_index = pindex;
                 last_locator_write_time = current_time;
-                // No need to handle errors in Commit. See rationale above.
-                Commit();
+                // Commit the last block written: pindex->pprev (after any rewind
+                // above). pindex itself is not read or written yet; committing it
+                // would skip it after a crash. Before the first block there is
+                // nothing to commit.
+                if (pindex->pprev) {
+                    m_best_block_index = pindex->pprev;
+                    // No need to handle errors in Commit. See rationale above.
+                    Commit();
+                }
             }
 
             CBlock block;
@@ -188,7 +194,10 @@ bool BaseIndex::Commit()
 bool BaseIndex::CommitInternal(CDBBatch& batch)
 {
     LOCK(cs_main);
-    GetDB().WriteBestBlock(batch, ::ChainActive().GetLocator(m_best_block_index));
+    // Nothing indexed yet: an empty locator. GetLocator(nullptr) would give
+    // the chain tip's, and the index would skip the whole chain.
+    const CBlockIndex* best = m_best_block_index.load();
+    GetDB().WriteBestBlock(batch, best ? ::ChainActive().GetLocator(best) : CBlockLocator{});
     return true;
 }
 

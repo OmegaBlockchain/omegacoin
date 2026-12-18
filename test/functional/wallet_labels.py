@@ -28,29 +28,34 @@ class WalletLabelsTest(BitcoinTestFramework):
         assert_equal(len(node.listunspent()), 0)
 
         # Note each time we call generate, all generated coins go into
-        # the same address, so we call twice to get two addresses w/500 each
+        # the same address, so we call twice to get two addresses with one
+        # mature coinbase each. Omega regtest (get_regtest_block_subsidy in
+        # blocktools.py): block 1 pays the 580,000 premine, block 2 pays 10.
+        # Dash paid 500 each.
         node.generatetoaddress(nblocks=1, address=node.getnewaddress(label='coinbase'))
         node.generatetoaddress(nblocks=101, address=node.getnewaddress(label='coinbase'))
-        assert_equal(node.getbalance(), 1000)
+        assert_equal(node.getbalance(), 580000 + 10)
 
         # there should be 2 address groups
-        # each with 1 address with a balance of 500 Dash
+        # each with 1 address, with balances of 580,000 and 10
         address_groups = node.listaddressgroupings()
         assert_equal(len(address_groups), 2)
         # the addresses aren't linked now, but will be after we send to the
         # common address
         linked_addresses = set()
+        group_balances = []
         for address_group in address_groups:
             assert_equal(len(address_group), 1)
             assert_equal(len(address_group[0]), 3)
-            assert_equal(address_group[0][1], 500)
+            group_balances.append(address_group[0][1])
             assert_equal(address_group[0][2], 'coinbase')
             linked_addresses.add(address_group[0][0])
+        assert_equal(sorted(group_balances), [10, 580000])
 
-        # send 500 from each address to a third address not in this wallet
+        # send everything from both addresses to a third address not in this wallet
         common_address = "yd5KMREs3GLMe6mTJYr3YrH1juwNwrFCfB"
         node.sendmany(
-            amounts={common_address: 1000},
+            amounts={common_address: 580000 + 10},
             minconf=1,
             addlocked=False,
             comment="",

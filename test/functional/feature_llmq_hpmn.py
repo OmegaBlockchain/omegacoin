@@ -20,6 +20,9 @@ from test_framework.util import (
     assert_equal, p2p_port, wait_until
 )
 
+# HPMN voting_weight, paid this many blocks in a row: Omega 10 (b1abfd9a9), Dash 4.
+HPMN_CONSECUTIVE_PAYMENTS = 10
+
 
 def extract_quorum_members(quorum_info):
     return [d['proTxHash'] for d in quorum_info["members"]]
@@ -133,8 +136,8 @@ class LLMQHPMNTest(DashTestFramework):
                 else:
                     # new HPMN
                     if current_hpmn is not None:
-                        # make sure the old one was paid 4 times in a row
-                        assert_equal(consecutive_payments, 4)
+                        # make sure the old one was paid HPMN_CONSECUTIVE_PAYMENTS times in a row
+                        assert_equal(consecutive_payments, HPMN_CONSECUTIVE_PAYMENTS)
                         consecutive_payments_rpc = self.nodes[0].protx('info', current_hpmn.proTxHash)['state']['consecutivePayments']
                         # old HPMN should have its nConsecutivePayments reset to 0
                         assert_equal(consecutive_payments_rpc, 0)
@@ -147,8 +150,8 @@ class LLMQHPMNTest(DashTestFramework):
             else:
                 # not a HPMN
                 if current_hpmn is not None:
-                    # make sure the old one was paid 4 times in a row
-                    assert_equal(consecutive_payments, 4)
+                    # make sure the old one was paid HPMN_CONSECUTIVE_PAYMENTS times in a row
+                    assert_equal(consecutive_payments, HPMN_CONSECUTIVE_PAYMENTS)
                     consecutive_payments_rpc = self.nodes[0].protx('info', current_hpmn.proTxHash)['state']['consecutivePayments']
                     # old HPMN should have its nConsecutivePayments reset to 0
                     assert_equal(consecutive_payments_rpc, 0)

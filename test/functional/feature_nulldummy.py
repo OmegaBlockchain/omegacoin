@@ -9,7 +9,8 @@ Generate 2 blocks (save the coinbases for later).
 Generate 427 more blocks.
 [Policy/Consensus] Check that NULLDUMMY compliant transactions are accepted in the 430th block.
 [Policy] Check that non-NULLDUMMY transactions are rejected before activation.
-[Consensus] Check that the new NULLDUMMY rules are not enforced on the 431st block.
+[Consensus] Check that the NULLDUMMY rules are enforced on the 431st block (Omega buries
+            NULLDUMMY at nSchnorrHeight, 1 on regtest, 3c32e99; Dash did not enforce it before 432).
 [Policy/Consensus] Check that the new NULLDUMMY rules are enforced on the 432nd block.
 """
 
@@ -70,11 +71,11 @@ class NULLDUMMYTest(BitcoinTestFramework):
         trueDummy(test2tx)
         assert_raises_rpc_error(-26, NULLDUMMY_ERROR, self.nodes[0].sendrawtransaction, test2tx.serialize().hex(), 0)
 
-        self.log.info("Test 3: Non-NULLDUMMY base transactions should be accepted in a block before activation [431]")
-        self.block_submit(self.nodes[0], [test2tx], True)
+        self.log.info("Test 3: Non-NULLDUMMY base transactions are rejected in a block (NULLDUMMY buried from height 1) [431]")
+        self.block_submit(self.nodes[0], [test2tx])
 
-        self.log.info("Test 4: Non-NULLDUMMY base multisig transaction is invalid after activation")
-        test4tx = create_transaction(self.nodes[0], test2tx.hash, self.address, amount=46)
+        self.log.info("Test 4: Non-NULLDUMMY base multisig transaction is invalid")
+        test4tx = create_transaction(self.nodes[0], txid2, self.address, amount=46)
         test6txs=[CTransaction(test4tx)]
         trueDummy(test4tx)
         assert_raises_rpc_error(-26, NULLDUMMY_ERROR, self.nodes[0].sendrawtransaction, test4tx.serialize().hex(), 0)

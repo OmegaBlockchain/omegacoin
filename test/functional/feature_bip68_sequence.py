@@ -50,8 +50,8 @@ class BIP68Test(BitcoinTestFramework):
         self.log.info("Running test sequence-lock-unconfirmed-inputs")
         self.test_sequence_lock_unconfirmed_inputs()
 
-        self.log.info("Running test BIP68 not consensus before versionbits activation")
-        self.test_bip68_not_consensus()
+        self.log.info("Running test BIP68 is consensus from height 1 (buried, 3c32e99)")
+        self.test_bip68_consensus()
 
         self.log.info("Activating BIP68 (and 112/113)")
         self.activateCSV()
@@ -338,8 +338,9 @@ class BIP68Test(BitcoinTestFramework):
     # versionbits activation.  If more blocks are mined prior to this test
     # being run, then it's possible the test has activated the soft fork, and
     # this test should be moved to run earlier, or deleted.
-    def test_bip68_not_consensus(self):
-        assert get_bip9_status(self.nodes[0], 'csv')['status'] != 'active'
+    # Omega buries BIP68 at nSchnorrHeight (1 on regtest, 3c32e99): it is consensus
+    # before the csv BIP9 deployment activates. Dash tested the opposite.
+    def test_bip68_consensus(self):
         txid = self.nodes[0].sendtoaddress(self.nodes[0].getnewaddress(), 2)
 
         tx1 = FromHex(CTransaction(), self.nodes[0].getrawtransaction(txid))
@@ -369,7 +370,7 @@ class BIP68Test(BitcoinTestFramework):
 
         assert_raises_rpc_error(-26, NOT_FINAL_ERROR, self.nodes[0].sendrawtransaction, ToHex(tx3))
 
-        # make a block that violates bip68; ensure that the tip updates
+        # make a block that violates bip68; ensure that it is rejected
         tip = int(self.nodes[0].getbestblockhash(), 16)
         block = create_block(tip, create_coinbase(self.nodes[0].getblockcount()+1), self.mocktime + 600)
         block.nVersion = 3
@@ -378,8 +379,8 @@ class BIP68Test(BitcoinTestFramework):
         block.rehash()
         block.solve()
 
-        assert_equal(None, self.nodes[0].submitblock(ToHex(block)))
-        assert_equal(self.nodes[0].getbestblockhash(), block.hash)
+        assert_equal('bad-txns-nonfinal', self.nodes[0].submitblock(ToHex(block)))
+        assert_equal(int(self.nodes[0].getbestblockhash(), 16), tip)
 
     def activateCSV(self):
         # activation should happen at block height 432 (3 periods)

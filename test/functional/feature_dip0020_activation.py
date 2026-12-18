@@ -5,7 +5,7 @@
 from test_framework.messages import COIN, COutPoint, CTransaction, CTxIn, CTxOut, ToHex
 from test_framework.script import CScript, OP_CAT, OP_DROP, OP_TRUE
 from test_framework.test_framework import BitcoinTestFramework
-from test_framework.util import assert_equal, assert_raises_rpc_error, get_bip9_status, satoshi_round
+from test_framework.util import satoshi_round
 
 '''
 feature_dip0020_activation.py
@@ -13,7 +13,6 @@ feature_dip0020_activation.py
 This test checks activation of DIP0020 opcodes
 '''
 
-DISABLED_OPCODE_ERROR = "non-mandatory-script-verify-flag (Attempted to use a disabled opcode)"
 
 
 class DIP0020ActivationTest(BitcoinTestFramework):
@@ -54,22 +53,13 @@ class DIP0020ActivationTest(BitcoinTestFramework):
         tx0.rehash()
         tx0_hex = ToHex(tx0)
 
-        # This tx isn't valid yet
-        assert_equal(get_bip9_status(self.nodes[0], 'dip0020')['status'], 'locked_in')
-        assert_raises_rpc_error(-26, DISABLED_OPCODE_ERROR, self.node.sendrawtransaction, tx0_hex)
-
-        # Generate enough blocks to activate DIP0020 opcodes
-        self.node.generate(98)
-        assert_equal(get_bip9_status(self.nodes[0], 'dip0020')['status'], 'active')
-
-        # Still need 1 more block for mempool to accept new opcodes
-        assert_raises_rpc_error(-26, DISABLED_OPCODE_ERROR, self.node.sendrawtransaction, tx0_hex)
-        self.node.generate(1)
-
-        # Should be spendable now
+        # Omega buries DIP0020 at nSchnorrHeight (1 on regtest, 3c32e99): the spend
+        # is valid at once, in the mempool and in a block. Dash tested activation.
         tx0id = self.node.sendrawtransaction(tx0_hex)
         assert tx0id in set(self.node.getrawmempool())
-
+        self.node.generate(1)
+        assert tx0id not in set(self.node.getrawmempool())
+        assert tx0id in self.node.getblock(self.node.getbestblockhash())['tx']
 
 if __name__ == '__main__':
     DIP0020ActivationTest().main()

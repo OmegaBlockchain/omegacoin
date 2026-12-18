@@ -323,7 +323,7 @@ The LDNOOBW part is CC BY 4.0: keep the attribution in a NOTICE file.
 
 | ID | Requirement |
 |----|-------------|
-| GW-01 | Run the new omegad; answer name queries from `smsgnameinfo` / `smsglistnames`. Never compute name state independently. |
+| GW-01 | Run the new omegad, unpruned (so that an index rebuild always works); answer name queries from `smsgnameinfo` / `smsglistnames`. Never compute name state independently. |
 | GW-02 | Directory and search apply §2.4 display and §10 screening. |
 | GW-03 | API: name lookup, availability check (tip plus mempool), directory with paging. |
 | GW-04 | IWF and proscribed lists are applied on the gateway only (§10.3). |

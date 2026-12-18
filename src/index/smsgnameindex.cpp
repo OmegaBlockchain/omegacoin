@@ -27,6 +27,9 @@ constexpr char DB_NAME = 'N';    //!< normalised name -> roomnames::NameRecord
 constexpr char DB_ROOMTX = 'T';  //!< txid -> RoomTxInfo
 constexpr char DB_UNDO = 'U';    //!< block hash -> NameIndexUndo
 
+// Format changes: migrate the stored data in place where possible. A version
+// mismatch rebuilds from the start height, which needs every block from there:
+// pruned nodes no longer have them and would need -reindex.
 constexpr uint32_t CURRENT_VERSION = 1;
 
 std::unique_ptr<SmsgNameIndex> g_smsgnameindex;
@@ -65,7 +68,13 @@ SmsgNameIndex::SmsgNameIndex(size_t n_cache_size, bool f_memory, bool f_wipe)
     : m_db(std::make_unique<SmsgNameIndex::DB>(n_cache_size, f_memory, f_wipe))
 {}
 
-SmsgNameIndex::~SmsgNameIndex() {}
+SmsgNameIndex::~SmsgNameIndex()
+{
+    // Stop the sync thread first, so that no flush sets the lock again.
+    Interrupt();
+    Stop();
+    ReleaseIndexPruneLock(GetName());
+}
 
 BaseIndex::DB& SmsgNameIndex::GetDB() const { return *m_db; }
 
@@ -87,6 +96,10 @@ void SmsgNameIndex::Fail(const std::string& reason)
         m_fail_reason = reason;
         ClearDirtyLocked();
     }
+    // A disabled index holds no prune lock (it rebuilds from its start height
+    // at the next start). m_failed is set first, under m_mutex, so no flush
+    // sets the lock again.
+    ReleaseIndexPruneLock(GetName());
     LogPrintf("%s: ERROR: %s. The name index is disabled and rebuilds on the next start.\n", GetName(), reason);
     try {
         m_db->Write(DB_FAILED, reason, true);
@@ -187,6 +200,8 @@ bool SmsgNameIndex::FlushLocked()
     WriteStateLocked(batch);
     if (!m_db->WriteBatch(batch)) return false; // keep the dirty state; retried at the next commit
     ClearDirtyLocked();
+    // The prune lock follows the position on disk, so a restart can resume.
+    if (!m_failed) SetPruneLockAt(m_applied);
     return true;
 }
 
@@ -303,7 +318,8 @@ bool SmsgNameIndex::PrepareState(std::string& error)
         for (const CBlockIndex* pindex = tip; pindex && pindex != anchor; pindex = pindex->pprev) {
             if (!(pindex->nStatus & BLOCK_HAVE_DATA) ||
                 (pindex->nHeight >= names_height && !(pindex->nStatus & BLOCK_HAVE_UNDO))) {
-                error = strprintf("block data from height %d is pruned; the name index needs blocks from height %d",
+                error = strprintf("block data from height %d is pruned; the name index needs blocks from height %d. "
+                                  "Restart with -reindex to rebuild it (this downloads the chain again)",
                                   pindex->nHeight, start);
                 return false;
             }
@@ -319,7 +335,8 @@ bool SmsgNameIndex::PrepareState(std::string& error)
 
 bool SmsgNameIndex::HandleSyncReadFailure(const CBlockIndex* pindex)
 {
-    Fail(strprintf("block %s at height %d cannot be read from disk (pruned?)",
+    Fail(strprintf("block %s at height %d cannot be read from disk (pruned?). "
+                   "Restart with -reindex to rebuild it (this downloads the chain again)",
                    pindex->GetBlockHash().ToString(), pindex->nHeight));
     return true;
 }

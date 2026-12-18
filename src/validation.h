@@ -232,6 +232,23 @@ void UnlinkPrunedFiles(const std::set<int>& setFilesToPrune);
 /** Prune block files up to a given height */
 void PruneBlockFilesManual(int nManualPruneHeight);
 
+/**
+ * Index prune locks, one per index that reads block and undo data (the SMSG
+ * room and room name indexes). A lock is the first height the index may still
+ * need: pruning never deletes a block file holding a block at or above the
+ * lowest lock. Thread-safe; the registry's mutex is a leaf (nothing else is
+ * locked while it is held), so it may be used under cs_main or an index lock.
+ */
+void SetIndexPruneLock(const std::string& index_name, int height_first);
+void ReleaseIndexPruneLock(const std::string& index_name);
+/** The lowest index prune lock, or std::numeric_limits<int>::max() if none is held. */
+int GetIndexPruneLockHeight();
+/**
+ * Lower the last prunable height to below the lock (from GetIndexPruneLockHeight).
+ * Returns false if no block may be pruned at all (a lock at height 0 or below).
+ */
+bool ApplyIndexPruneLock(unsigned int& last_prunable, int lock_height);
+
 /** (try to) add transaction to memory pool */
 bool AcceptToMemoryPool(CTxMemPool& pool, CValidationState &state, const CTransactionRef &tx,
                         bool* pfMissingInputs, bool bypass_limits,
@@ -428,7 +445,13 @@ private:
     bool FindBlockPos(FlatFilePos& pos, unsigned int nAddSize, unsigned int nHeight, uint64_t nTime, bool fKnown = false);
     bool FindUndoPos(CValidationState& state, int nFile, FlatFilePos& pos, unsigned int nAddSize);
     void FindFilesToPruneManual(std::set<int>& setFilesToPrune, int nManualPruneHeight);
-    void FindFilesToPrune(std::set<int>& setFilesToPrune, uint64_t nPruneAfterHeight);
+    /**
+     * held_by_index_lock: set if a file due for pruning was kept only because
+     * of an index prune lock. Index locks follow each index's position on
+     * disk, which moves at a full flush: the caller then flushes in full, so
+     * that the next check can prune it.
+     */
+    void FindFilesToPrune(std::set<int>& setFilesToPrune, uint64_t nPruneAfterHeight, bool& held_by_index_lock);
 
 public:
     BlockMap m_block_index GUARDED_BY(cs_main);

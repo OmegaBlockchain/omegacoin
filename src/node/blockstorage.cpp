@@ -20,11 +20,15 @@
 #include <util/system.h>
 #include <util/translation.h>
 
+#include <limits>
+#include <map>
 #include <set>
+#include <string>
 
 static FlatFileSeq BlockFileSeq()
 {
-    return FlatFileSeq(GetBlocksDir(), "blk", BLOCKFILE_CHUNK_SIZE);
+    // -fastprune (tests): small block files, so pruning can be tested quickly.
+    return FlatFileSeq(GetBlocksDir(), "blk", gArgs.GetBoolArg("-fastprune", false) ? 0x4000 /* 16 KiB */ : BLOCKFILE_CHUNK_SIZE);
 }
 
 static FlatFileSeq UndoFileSeq()
@@ -197,7 +201,12 @@ bool BlockManager::FindBlockPos(FlatFilePos& pos, unsigned int nAddSize, unsigne
 
     bool finalize_undo = false;
     if (!fKnown) {
-        while (m_blockfile_info[nFile].nSize + nAddSize >= MAX_BLOCKFILE_SIZE) {
+        unsigned int max_blockfile_size{gArgs.GetBoolArg("-fastprune", false) ? 0x10000 /* 64 KiB */ : MAX_BLOCKFILE_SIZE};
+        // A block larger than the file size gets a file of its own (-fastprune).
+        if (nAddSize >= max_blockfile_size) {
+            max_blockfile_size = nAddSize + 1;
+        }
+        while (m_blockfile_info[nFile].nSize + nAddSize >= max_blockfile_size) {
             finalize_undo = (m_blockfile_info[nFile].nHeightLast == (unsigned int)::ChainActive().Tip()->nHeight);
             nFile++;
             if (m_blockfile_info.size() <= nFile) {
@@ -354,6 +363,11 @@ void BlockManager::FindFilesToPruneManual(std::set<int>& setFilesToPrune, int nM
         return;
 
     unsigned int nLastBlockWeCanPrune = std::min((unsigned)nManualPruneHeight, ::ChainActive().Tip()->nHeight - MIN_BLOCKS_TO_KEEP);
+    const int index_lock = GetIndexPruneLockHeight();
+    if (!ApplyIndexPruneLock(nLastBlockWeCanPrune, index_lock)) {
+        LogPrintf("Prune (Manual): an index still needs every block (index prune lock=%d); nothing pruned\n", index_lock);
+        return;
+    }
     int count = 0;
     for (int fileNumber = 0; fileNumber < m_last_blockfile; fileNumber++) {
         if (m_blockfile_info[fileNumber].nSize == 0 || m_blockfile_info[fileNumber].nHeightLast > nLastBlockWeCanPrune)
@@ -362,11 +376,12 @@ void BlockManager::FindFilesToPruneManual(std::set<int>& setFilesToPrune, int nM
         setFilesToPrune.insert(fileNumber);
         count++;
     }
-    LogPrintf("Prune (Manual): prune_height=%d removed %d blk/rev pairs\n", nLastBlockWeCanPrune, count);
+    LogPrintf("Prune (Manual): prune_height=%d removed %d blk/rev pairs (index prune lock=%d)\n", nLastBlockWeCanPrune, count, index_lock);
 }
 
-void BlockManager::FindFilesToPrune(std::set<int>& setFilesToPrune, uint64_t nPruneAfterHeight)
+void BlockManager::FindFilesToPrune(std::set<int>& setFilesToPrune, uint64_t nPruneAfterHeight, bool& held_by_index_lock)
 {
+    held_by_index_lock = false;
     LOCK2(cs_main, m_cs_last_blockfile);
     if (::ChainActive().Tip() == nullptr || nPruneTarget == 0) {
         return;
@@ -376,6 +391,9 @@ void BlockManager::FindFilesToPrune(std::set<int>& setFilesToPrune, uint64_t nPr
     }
 
     unsigned int nLastBlockWeCanPrune = ::ChainActive().Tip()->nHeight - MIN_BLOCKS_TO_KEEP;
+    const unsigned int last_without_index_lock = nLastBlockWeCanPrune;
+    const int index_lock = GetIndexPruneLockHeight();
+    const bool index_lock_allows_any = ApplyIndexPruneLock(nLastBlockWeCanPrune, index_lock);
     uint64_t nCurrentUsage = CalculateCurrentUsage();
     uint64_t nBuffer = BLOCKFILE_CHUNK_SIZE + UNDOFILE_CHUNK_SIZE;
     uint64_t nBytesToPrune;
@@ -395,8 +413,13 @@ void BlockManager::FindFilesToPrune(std::set<int>& setFilesToPrune, uint64_t nPr
             if (nCurrentUsage + nBuffer < nPruneTarget)
                 break;
 
-            if (m_blockfile_info[fileNumber].nHeightLast > nLastBlockWeCanPrune)
+            if (m_blockfile_info[fileNumber].nHeightLast > last_without_index_lock)
                 continue;
+
+            if (!index_lock_allows_any || m_blockfile_info[fileNumber].nHeightLast > nLastBlockWeCanPrune) {
+                held_by_index_lock = true; // due, but an index has not processed it (on disk) yet
+                continue;
+            }
 
             PruneOneBlockFile(fileNumber);
             setFilesToPrune.insert(fileNumber);
@@ -405,8 +428,41 @@ void BlockManager::FindFilesToPrune(std::set<int>& setFilesToPrune, uint64_t nPr
         }
     }
 
-    LogPrint(BCLog::PRUNE, "Prune: target=%dMiB actual=%dMiB diff=%dMiB max_prune_height=%d removed %d blk/rev pairs\n",
+    LogPrint(BCLog::PRUNE, "Prune: target=%dMiB actual=%dMiB diff=%dMiB max_prune_height=%d removed %d blk/rev pairs (index prune lock=%d%s)\n",
              nPruneTarget / 1024 / 1024, nCurrentUsage / 1024 / 1024,
              ((int64_t)nPruneTarget - (int64_t)nCurrentUsage) / 1024 / 1024,
-             nLastBlockWeCanPrune, count);
+             nLastBlockWeCanPrune, count, index_lock, held_by_index_lock ? ", held back a file" : "");
+}
+
+static Mutex g_index_prune_locks_mutex;
+static std::map<std::string, int> g_index_prune_locks GUARDED_BY(g_index_prune_locks_mutex);
+
+void SetIndexPruneLock(const std::string& index_name, int height_first)
+{
+    LOCK(g_index_prune_locks_mutex);
+    g_index_prune_locks[index_name] = height_first;
+}
+
+void ReleaseIndexPruneLock(const std::string& index_name)
+{
+    LOCK(g_index_prune_locks_mutex);
+    g_index_prune_locks.erase(index_name);
+}
+
+int GetIndexPruneLockHeight()
+{
+    LOCK(g_index_prune_locks_mutex);
+    int lowest = std::numeric_limits<int>::max();
+    for (const auto& entry : g_index_prune_locks) {
+        lowest = std::min(lowest, entry.second);
+    }
+    return lowest;
+}
+
+bool ApplyIndexPruneLock(unsigned int& last_prunable, int lock_height)
+{
+    if (lock_height == std::numeric_limits<int>::max()) return true;
+    if (lock_height <= 0) return false;
+    last_prunable = std::min(last_prunable, static_cast<unsigned int>(lock_height - 1));
+    return true;
 }

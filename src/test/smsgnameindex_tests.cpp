@@ -6,6 +6,7 @@
 // sync, reorg rewind, restart consistency, failure isolation, chain params.
 
 #include <index/smsgnameindex.h>
+#include <index/smsgroomindex.h>
 
 #include <chainparams.h>
 #include <consensus/validation.h>
@@ -29,6 +30,7 @@
 
 #include <boost/test/unit_test.hpp>
 
+#include <limits>
 #include <memory>
 #include <string>
 #include <vector>
@@ -717,6 +719,274 @@ BOOST_AUTO_TEST_CASE(pruned_block_at_start_disables_index_only)
         victim->nStatus |= BLOCK_HAVE_UNDO;
     }
     BOOST_CHECK(!ShutdownRequested());
+}
+
+static void SyncRoomIndex(SmsgRoomIndex& index)
+{
+    const int64_t start = GetTimeMillis();
+    while (!index.BlockUntilSyncedToCurrentChain()) {
+        BOOST_REQUIRE(start + 10000 > GetTimeMillis());
+        BOOST_REQUIRE(!index.IsFailed());
+        UninterruptibleSleep(std::chrono::milliseconds{50});
+    }
+}
+
+static int TipHeight() { return WITH_LOCK(cs_main, return ::ChainActive().Height()); }
+
+static bool HaveData(int height)
+{
+    LOCK(cs_main);
+    return ::ChainActive()[height]->nStatus & BLOCK_HAVE_DATA;
+}
+
+/** -fastprune and prune mode for one test, restored afterwards. */
+struct FastPruneMode {
+    FastPruneMode()
+    {
+        gArgs.ForceSetArg("-fastprune", "1");
+        LOCK(cs_main);
+        fPruneMode = true;
+    }
+    ~FastPruneMode()
+    {
+        gArgs.ForceSetArg("-fastprune", "0");
+        LOCK(cs_main);
+        fPruneMode = false;
+        fHavePruned = false;
+    }
+};
+
+// The registry of index prune locks, and how a lock limits pruning.
+BOOST_AUTO_TEST_CASE(prune_lock_registry)
+{
+    constexpr int NONE = std::numeric_limits<int>::max();
+    BOOST_CHECK_EQUAL(GetIndexPruneLockHeight(), NONE); // earlier tests released theirs
+    SetIndexPruneLock("a", 500);
+    SetIndexPruneLock("b", 300);
+    BOOST_CHECK_EQUAL(GetIndexPruneLockHeight(), 300); // the lowest lock wins
+    SetIndexPruneLock("b", 700);                       // a lock moves
+    BOOST_CHECK_EQUAL(GetIndexPruneLockHeight(), 500);
+    ReleaseIndexPruneLock("a");
+    BOOST_CHECK_EQUAL(GetIndexPruneLockHeight(), 700);
+    ReleaseIndexPruneLock("b");
+    ReleaseIndexPruneLock("never set");
+    BOOST_CHECK_EQUAL(GetIndexPruneLockHeight(), NONE);
+
+    unsigned int last = 1000;
+    BOOST_CHECK(ApplyIndexPruneLock(last, NONE));
+    BOOST_CHECK_EQUAL(last, 1000U);
+    BOOST_CHECK(ApplyIndexPruneLock(last, 5000)); // above: no change
+    BOOST_CHECK_EQUAL(last, 1000U);
+    BOOST_CHECK(ApplyIndexPruneLock(last, 1001)); // block 1001 needed: 1000 may go
+    BOOST_CHECK_EQUAL(last, 1000U);
+    BOOST_CHECK(ApplyIndexPruneLock(last, 1000)); // block 1000 needed
+    BOOST_CHECK_EQUAL(last, 999U);
+    BOOST_CHECK(ApplyIndexPruneLock(last, 1));    // only genesis may go
+    BOOST_CHECK_EQUAL(last, 0U);
+    BOOST_CHECK(!ApplyIndexPruneLock(last, 0));   // nothing may go
+    BOOST_CHECK(!ApplyIndexPruneLock(last, -3));
+}
+
+// Each index's lock follows its position on disk (less the rewind margin);
+// a disabled or destroyed index holds none.
+BOOST_AUTO_TEST_CASE(prune_lock_follows_persisted_position)
+{
+    Mine({RoomTx("London", alice, FEE)});
+    {
+        SmsgNameIndex names(1 << 20, false, true);
+        SmsgRoomIndex rooms(1 << 20, false, true);
+        names.Start();
+        rooms.Start();
+        Sync(names);
+        SyncRoomIndex(rooms);
+        ::ChainstateActive().ForceFlushStateToDisk();
+        SyncWithValidationInterfaceQueue();
+        const int persisted = TipHeight();
+        BOOST_CHECK_EQUAL(GetIndexPruneLockHeight(), persisted + 1 - INDEX_PRUNE_LOCK_MARGIN);
+
+        // A block processed but not yet on disk does not move the lock.
+        Mine();
+        BOOST_CHECK(names.BlockUntilSyncedToCurrentChain());
+        BOOST_CHECK(rooms.BlockUntilSyncedToCurrentChain());
+        BOOST_CHECK_EQUAL(GetIndexPruneLockHeight(), persisted + 1 - INDEX_PRUNE_LOCK_MARGIN);
+        // Once both are on disk, it does.
+        ::ChainstateActive().ForceFlushStateToDisk();
+        SyncWithValidationInterfaceQueue();
+        BOOST_CHECK_EQUAL(GetIndexPruneLockHeight(), persisted + 2 - INDEX_PRUNE_LOCK_MARGIN);
+
+        // The name index disables itself: its lock goes; the room index's stays.
+        names.InjectFailureForTesting();
+        Mine({RoomTx("Paris", bob, FEE)});
+        BOOST_CHECK(names.BlockUntilSyncedToCurrentChain());
+        BOOST_CHECK(names.IsFailed());
+        ::ChainstateActive().ForceFlushStateToDisk();
+        SyncWithValidationInterfaceQueue();
+        BOOST_CHECK_EQUAL(GetIndexPruneLockHeight(), TipHeight() + 1 - INDEX_PRUNE_LOCK_MARGIN); // the room index's
+        names.Stop();
+        rooms.Stop();
+        SyncWithValidationInterfaceQueue();
+    }
+    BOOST_CHECK_EQUAL(GetIndexPruneLockHeight(), std::numeric_limits<int>::max());
+}
+
+// Pruning never deletes blocks an index has not processed: indexes stopped at
+// height H resume after pruning. Without their locks, the same pruning makes
+// them disable themselves, and the node keeps running.
+BOOST_AUTO_TEST_CASE(pruning_keeps_blocks_indexes_have_not_processed)
+{
+    FastPruneMode prune_mode;
+    const auto mine_empty = [&](int n) {
+        for (int i = 0; i < n; ++i) CreateAndProcessBlock({}, coinbase_script);
+    };
+
+    // The fixture's blocks are in one large file; later ones go to small files.
+    mine_empty(30);
+
+    // Both indexes on disk at H, then stopped: their locks stay.
+    auto names = std::make_unique<SmsgNameIndex>(1 << 20, false, true);
+    auto rooms = std::make_unique<SmsgRoomIndex>(1 << 20, false, true);
+    names->Start();
+    rooms->Start();
+    Sync(*names);
+    SyncRoomIndex(*rooms);
+    ::ChainstateActive().ForceFlushStateToDisk();
+    SyncWithValidationInterfaceQueue();
+    const int h = TipHeight();
+    names->Stop();
+    rooms->Stop();
+    SyncWithValidationInterfaceQueue();
+    BOOST_CHECK_EQUAL(GetIndexPruneLockHeight(), h + 1 - INDEX_PRUNE_LOCK_MARGIN);
+
+    // The node moves on: a registration, then enough blocks that a manual
+    // prune to tip - 288 would reach well past H.
+    const CMutableTransaction oslo = RoomTx("Oslo", alice, FEE);
+    Mine({oslo});
+    mine_empty(900);
+    PruneBlockFilesManual(TipHeight() - MIN_BLOCKS_TO_KEEP);
+    BOOST_CHECK(!HaveData(1));                                  // pruning happened
+    for (int height = h + 1 - INDEX_PRUNE_LOCK_MARGIN; height <= TipHeight(); ++height) {
+        BOOST_REQUIRE_MESSAGE(HaveData(height), "block " << height << " pruned under the lock");
+    }
+
+    // The indexes resume from H and catch up.
+    names.reset();
+    rooms.reset();
+    BOOST_CHECK_EQUAL(GetIndexPruneLockHeight(), std::numeric_limits<int>::max());
+    names = std::make_unique<SmsgNameIndex>(1 << 20, false, false);
+    rooms = std::make_unique<SmsgRoomIndex>(1 << 20, false, false);
+    names->Start();
+    rooms->Start();
+    Sync(*names);
+    SyncRoomIndex(*rooms);
+    BOOST_CHECK(!names->IsFailed());
+    BOOST_CHECK(!rooms->IsFailed());
+    BOOST_CHECK(Name(*names, "oslo").owner_pubkey == Pub(alice));
+    SmsgRoomIndexEntry entry;
+    BOOST_CHECK(rooms->FindRoom(oslo.GetHash(), entry));
+    ::ChainstateActive().ForceFlushStateToDisk();
+    SyncWithValidationInterfaceQueue();
+    const int t = TipHeight();
+    names.reset(); // destroyed: no locks
+    rooms.reset();
+
+    // Control: without locks, the same pruning goes past T, and indexes
+    // resuming from T disable themselves; the node keeps running.
+    mine_empty(900);
+    PruneBlockFilesManual(TipHeight() - MIN_BLOCKS_TO_KEEP);
+    BOOST_CHECK(!HaveData(t + 1));
+    names = std::make_unique<SmsgNameIndex>(1 << 20, false, false);
+    rooms = std::make_unique<SmsgRoomIndex>(1 << 20, false, false);
+    names->Start();
+    rooms->Start();
+    std::string reason;
+    BOOST_CHECK(names->IsFailed(&reason));
+    BOOST_CHECK_MESSAGE(reason.find("-reindex") != std::string::npos, reason);
+    const int64_t start = GetTimeMillis();
+    while (!rooms->IsFailed()) {
+        BOOST_REQUIRE(start + 10000 > GetTimeMillis());
+        UninterruptibleSleep(std::chrono::milliseconds{50});
+    }
+    BOOST_CHECK(rooms->IsFailed(&reason));
+    BOOST_CHECK_MESSAGE(reason.find("-reindex") != std::string::npos, reason);
+    BOOST_CHECK_EQUAL(GetIndexPruneLockHeight(), std::numeric_limits<int>::max()); // disabled: no locks
+    BOOST_CHECK(!ShutdownRequested());
+    const int height = TipHeight();
+    mine_empty(1);
+    BOOST_CHECK_EQUAL(TipHeight(), height + 1);
+    names.reset();
+    rooms.reset();
+    SyncWithValidationInterfaceQueue();
+}
+
+// Automatic pruning (-prune=<target>) honours the locks the same way.
+BOOST_AUTO_TEST_CASE(automatic_pruning_respects_index_locks)
+{
+    FastPruneMode prune_mode;
+    const uint64_t saved_target = nPruneTarget;
+    nPruneTarget = 1; // prune everything allowed
+    const auto mine_empty = [&](int n) {
+        for (int i = 0; i < n; ++i) CreateAndProcessBlock({}, coinbase_script);
+    };
+    mine_empty(30);
+
+    auto names = std::make_unique<SmsgNameIndex>(1 << 20, false, true);
+    names->Start();
+    Sync(*names);
+    ::ChainstateActive().ForceFlushStateToDisk();
+    SyncWithValidationInterfaceQueue();
+    const int h = TipHeight();
+    names->Stop();
+    SyncWithValidationInterfaceQueue();
+
+    mine_empty(1200); // past nPruneAfterHeight and far past h; pruning runs as blocks are written
+    ::ChainstateActive().ForceFlushStateToDisk();
+    BOOST_CHECK(!HaveData(1));
+    for (int height = h + 1 - INDEX_PRUNE_LOCK_MARGIN; height <= TipHeight(); ++height) {
+        BOOST_REQUIRE_MESSAGE(HaveData(height), "block " << height << " pruned under the lock");
+    }
+    names.reset();
+    names = std::make_unique<SmsgNameIndex>(1 << 20, false, false);
+    names->Start();
+    Sync(*names);
+    BOOST_CHECK(!names->IsFailed());
+    names.reset();
+    SyncWithValidationInterfaceQueue();
+    nPruneTarget = saved_target;
+}
+
+// A lock that holds back every file due for pruning must not stall automatic
+// pruning: the node then flushes in full, the index commits (moving its lock),
+// and the next check prunes. The index runs throughout; nothing flushes
+// explicitly.
+BOOST_AUTO_TEST_CASE(automatic_pruning_does_not_stall_behind_index_locks)
+{
+    FastPruneMode prune_mode;
+    const uint64_t saved_target = nPruneTarget;
+    nPruneTarget = 1;
+
+    // On disk at the fixture's tip, which is the last block of the first
+    // file: under the lock (tip + 1 - margin) no file can go yet.
+    auto names = std::make_unique<SmsgNameIndex>(1 << 20, false, true);
+    names->Start();
+    Sync(*names);
+    const int h = TipHeight();
+    BOOST_CHECK_EQUAL(GetIndexPruneLockHeight(), h + 1 - INDEX_PRUNE_LOCK_MARGIN);
+
+    for (int i = 0; i < 1200; ++i) CreateAndProcessBlock({}, coinbase_script);
+    BOOST_CHECK(names->BlockUntilSyncedToCurrentChain());
+    SyncWithValidationInterfaceQueue();
+
+    BOOST_CHECK(!HaveData(1));      // pruning went ahead
+    BOOST_CHECK(!HaveData(h + 100));
+    const int lock = GetIndexPruneLockHeight();
+    BOOST_CHECK(lock > h + 1 - INDEX_PRUNE_LOCK_MARGIN); // the index committed, its lock moved
+    for (int height = lock; height <= TipHeight(); ++height) {
+        BOOST_REQUIRE_MESSAGE(HaveData(height), "block " << height << " pruned under the lock");
+    }
+    BOOST_CHECK(!names->IsFailed());
+    names.reset();
+    SyncWithValidationInterfaceQueue();
+    nPruneTarget = saved_target;
 }
 
 BOOST_AUTO_TEST_SUITE_END()

@@ -1198,6 +1198,11 @@ static UniValue pruneblockchain(const JSONRPCRequest& request)
     if (!fPruneMode)
         throw JSONRPCError(RPC_MISC_ERROR, "Cannot prune blocks because node is not in prune mode.");
 
+    // Index prune locks follow each index's position on disk. Flush first and
+    // let the indexes commit, so that what they have processed can go now.
+    ::ChainstateActive().ForceFlushStateToDisk();
+    SyncWithValidationInterfaceQueue();
+
     LOCK(cs_main);
 
     int heightParam = request.params[0].get_int();

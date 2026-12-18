@@ -85,9 +85,23 @@ name: rooms can carry any bytes.
 - **It never stops the node.** On any error it logs, disables itself, and
   rebuilds at the next start. If it cannot confirm at start-up that its
   position is on the active chain (for example after a crash), it rebuilds.
-- **Pruned nodes** need block data from block 3,508,843, and undo data from
-  activation. If pruning has removed data the index needs, the index is
-  disabled and the node keeps running. A later release adds a prune lock.
+- **Pruned nodes.** Pruning never deletes block or undo data that the room
+  index or the name index has not yet processed: each index holds a prune
+  lock at its position on disk, and pruning (automatic or `pruneblockchain`)
+  keeps everything from the lowest lock. `pruneblockchain` first flushes, so
+  the indexes can release what they have already processed.
+- **Indexes never need blocks below their start.** The room index now skips
+  blocks below its floor (3,508,843 on mainnet), as the name index does, so a
+  node that pruned older blocks can still build both. Before, the room index
+  read every block from genesis and stopped a pruned node.
+- **A rebuild on a pruned node needs blocks that are gone.** An index that has
+  to rebuild (after a crash with the index ahead of the chain, a failure, or
+  a format change) disables itself and logs the reason; the node keeps
+  running, and `smsglistrooms` / `smsggetroominfo` or the name RPCs report it.
+  Restart with `-reindex` to rebuild it (this downloads the chain again).
+- **Gateways and RoomService must run unpruned**, so that a rebuild always
+  works. At today's block sizes, the blocks from 3,508,843 on grow by about
+  0.4 GB a year.
 
 ## Other changes
 

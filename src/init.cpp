@@ -960,6 +960,7 @@ void SetupServerArgs(NodeContext& node)
     hidden_args.emplace_back("-zmqpubrawsmsghwm=<n>");
 #endif
 
+    argsman.AddArg("-fastprune", "Use smaller block files (64 KiB) so that pruning can be tested quickly", ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::DEBUG_TEST);
     argsman.AddArg("-smsgnamesenddelay=<ms>", "Regtest only: wait this long (at most 60000 ms) before the final chain check when sending a room name transaction (default: 0)", ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::DEBUG_TEST);
     argsman.AddArg("-smsgnameindexflush=<n>", strprintf("Flush the room name index after a block once this many changes are pending (default: %u)", SmsgNameIndex::DEFAULT_FLUSH_THRESHOLD), ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::DEBUG_TEST);
     argsman.AddArg("-checkblockindex", strprintf("Do a consistency check for the block tree, and  occasionally. (default: %u, regtest: %u)", defaultChainParams->DefaultConsistencyChecks(), regtestChainParams->DefaultConsistencyChecks()), ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::DEBUG_TEST);

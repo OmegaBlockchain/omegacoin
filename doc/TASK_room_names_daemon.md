@@ -172,6 +172,15 @@ them from `nSchnorrHeight`. The functional tests need the `dash_hash` module
 Also: the `depends` libevent no longer links against the current glibc
 (`sysctl`); builds currently use the system libraries.
 
+`rpc_blockchain.py` (fails in `_test_getblockheader`, called at line 64,
+before its pruning checks) and `p2p_node_network_limited.py` (line 47,
+`wait_until` times out) fail the same way on the guix build: found in the
+prune lock task, not investigated yet.
+
+Extended `feature_pruning.py` also fails before this task (found in the
+prune lock task, identical on the guix build): its "big blockchain" is
+17 MiB instead of over 550 MiB, so `blk00000.dat` is never due for pruning.
+
 Also failing before this task (found in step 5, identical on the guix
 build of `dcbd2dd`), added to the same separate task: functional
 `wallet_basic.py`, `rpc_psbt.py` and `wallet_labels.py` (Dash reward and
@@ -279,3 +288,29 @@ fee values), and `test/lint/check-rpc-mappings.py` (does not parse
   activating change (3,600,000 and the real scripts) is its own small release
   later.
 * OD-02, and the testnet scripts and tip, will come from Rob.
+
+15. Prune lock (separate task after step 7, Rob, 18 December 2026)
+-----------------------------------------------------------------
+
+* One registry of index prune locks (`SetIndexPruneLock`, in
+  `node/blockstorage.cpp`), used by the room and name indexes. A lock is the
+  next block the index has to process, from its position on disk, less a
+  margin of 10 blocks for rewinds. Automatic and manual pruning never delete
+  a block file at or above the lowest lock. A disabled or destroyed index
+  holds none. This replaces the step 1 answer "keep everything from the
+  floor": pruned nodes stay within their target.
+* The room index skips blocks below its floor (`BaseIndex::SkipBelowHeight`),
+  and a block it cannot read disables it, not the node; the room RPCs report
+  it.
+* A rebuild on a pruned node (crash with the index ahead, failure marker,
+  format change) cannot work: the index disables itself, logs "restart with
+  -reindex". Gateways and RoomService run unpruned (release notes, GW-01).
+* Future index format changes migrate in place where possible, so pruned
+  nodes need no -reindex after an upgrade.
+* Test options: `-fastprune` (64 KiB block files, backported from Bitcoin
+  Core) and `-smsgroomindexfloor` (regtest only). `pruneblockchain` flushes
+  first so that the locks are current.
+* Index positions on disk move at full flushes. If a lock holds back a file
+  due for automatic pruning, the node flushes in full (at most once per
+  check), so the indexes commit and the next check prunes; otherwise
+  pruning could stall until the next cache or daily flush.

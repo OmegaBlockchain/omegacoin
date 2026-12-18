@@ -63,7 +63,44 @@ SmsgRoomIndex::SmsgRoomIndex(size_t n_cache_size, bool f_memory, bool f_wipe)
     : m_db(std::make_unique<SmsgRoomIndex::DB>(n_cache_size, f_memory, f_wipe))
 {}
 
-SmsgRoomIndex::~SmsgRoomIndex() {}
+SmsgRoomIndex::~SmsgRoomIndex()
+{
+    // Stop the sync thread first, so that no commit sets the lock again.
+    Interrupt();
+    Stop();
+    ReleaseIndexPruneLock(GetName());
+}
+
+int SmsgRoomIndex::SkipBelowHeight() const
+{
+    return Params().SmsgRoomIndexFloor();
+}
+
+bool SmsgRoomIndex::HandleSyncReadFailure(const CBlockIndex* pindex)
+{
+    const std::string reason = strprintf(
+        "block %s at height %d cannot be read from disk (pruned?); the room index needs blocks from height %d. "
+        "Restart with -reindex to rebuild it (this downloads the chain again)",
+        pindex->GetBlockHash().ToString(), pindex->nHeight, SkipBelowHeight());
+    {
+        LOCK(m_fail_mutex);
+        m_fail_reason = reason;
+    }
+    m_failed = true;
+    LogPrintf("%s: ERROR: %s. The room index is disabled; the node keeps running.\n", GetName(), reason);
+    ReleaseIndexPruneLock(GetName());
+    return true; // the sync stops; no commit follows
+}
+
+bool SmsgRoomIndex::IsFailed(std::string* reason) const
+{
+    if (!m_failed) return false;
+    if (reason) {
+        LOCK(m_fail_mutex);
+        *reason = m_fail_reason;
+    }
+    return true;
+}
 
 bool SmsgRoomIndex::WriteBlock(const CBlock& block, const CBlockIndex* pindex)
 {

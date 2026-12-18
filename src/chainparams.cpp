@@ -1082,6 +1082,7 @@ public:
         UpdateVersionBitsParametersFromArgs(args);
         UpdateDIP3ParametersFromArgs(args);
         UpdateDIP8ParametersFromArgs(args);
+        UpdateSmsgRoomIndexFloorFromArgs(args);
         UpdateBudgetParametersFromArgs(args);
         UpdatePhantomParametersFromArgs(args);
         UpdateLWMAParametersFromArgs(args);
@@ -1199,6 +1200,9 @@ public:
         consensus.DIP0003EnforcementHeight = nEnforcementHeight;
     }
     void UpdateDIP3ParametersFromArgs(const ArgsManager& args);
+
+    /** -smsgroomindexfloor (regtest only): the room index floor, to test pruned nodes. */
+    void UpdateSmsgRoomIndexFloorFromArgs(const ArgsManager& args);
 
     /**
      * Allows modifying the DIP8 activation height
@@ -1331,6 +1335,18 @@ void CRegTestParams::UpdateVersionBitsParametersFromArgs(const ArgsManager& args
             throw std::runtime_error(strprintf("Invalid deployment (%s)", vDeploymentParams[0]));
         }
     }
+}
+
+void CRegTestParams::UpdateSmsgRoomIndexFloorFromArgs(const ArgsManager& args)
+{
+    if (!args.IsArgSet("-smsgroomindexfloor")) return;
+    int floor;
+    if (!ParseInt32(args.GetArg("-smsgroomindexfloor", ""), &floor) || floor < 1) {
+        throw std::runtime_error(strprintf("Invalid -smsgroomindexfloor (%s): must be a height of at least 1",
+                                           args.GetArg("-smsgroomindexfloor", "")));
+    }
+    LogPrintf("Setting the SMSG room index floor to %d\n", floor);
+    m_smsg_room_index_floor = floor;
 }
 
 void CRegTestParams::UpdateDIP3ParametersFromArgs(const ArgsManager& args)

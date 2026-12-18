@@ -7,6 +7,10 @@
 
 #include <index/base.h>
 #include <serialize.h>
+#include <sync.h>
+
+#include <atomic>
+#include <string>
 
 #include <vector>
 
@@ -39,6 +43,10 @@ protected:
 private:
     const std::unique_ptr<DB> m_db;
 
+    std::atomic<bool> m_failed{false};
+    mutable Mutex m_fail_mutex;
+    std::string m_fail_reason GUARDED_BY(m_fail_mutex);
+
 protected:
     bool WriteBlock(const CBlock& block, const CBlockIndex* pindex) override;
     bool Rewind(const CBlockIndex* current_tip, const CBlockIndex* new_tip) override;
@@ -46,6 +54,13 @@ protected:
     BaseIndex::DB& GetDB() const override;
 
     const char* GetName() const override { return "smsgroomindex"; }
+
+    /// No rooms exist below the floor (chainparams): those blocks are skipped
+    /// and may be pruned.
+    int SkipBelowHeight() const override;
+    bool UsesPruneLock() const override { return true; }
+    /// A block that cannot be read (pruned) disables this index, not the node.
+    bool HandleSyncReadFailure(const CBlockIndex* pindex) override;
 
 public:
     explicit SmsgRoomIndex(size_t n_cache_size, bool f_memory = false, bool f_wipe = false);
@@ -56,6 +71,9 @@ public:
 
     /// Return all indexed rooms.
     bool ListRooms(std::vector<std::pair<uint256, SmsgRoomIndexEntry>>& rooms);
+
+    /// True if the index has disabled itself (a block it needs is not on disk).
+    bool IsFailed(std::string* reason = nullptr) const;
 };
 
 /// The global SMSG room index.  May be null.

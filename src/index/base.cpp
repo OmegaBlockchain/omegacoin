@@ -63,8 +63,25 @@ bool BaseIndex::Init()
     } else {
         m_best_block_index = FindForkInGlobalIndex(::ChainActive(), locator);
     }
-    m_synced = m_best_block_index.load() == ::ChainActive().Tip();
+    // Blocks below SkipBelowHeight() are never indexed (they may be pruned):
+    // start the sync just below it.
+    const CBlockIndex* tip = ::ChainActive().Tip();
+    const int skip_below = SkipBelowHeight();
+    if (skip_below > 0 && tip) {
+        const CBlockIndex* best = m_best_block_index.load();
+        if (!best || best->nHeight < skip_below - 1) {
+            m_best_block_index = ::ChainActive()[std::min(tip->nHeight, skip_below - 1)];
+        }
+    }
+    m_synced = m_best_block_index.load() == tip;
+    if (UsesPruneLock()) SetPruneLockAt(m_best_block_index.load());
     return true;
+}
+
+void BaseIndex::SetPruneLockAt(const CBlockIndex* persisted)
+{
+    const int next = persisted ? persisted->nHeight + 1 : 0;
+    SetIndexPruneLock(GetName(), std::max(0, next - INDEX_PRUNE_LOCK_MARGIN));
 }
 
 static const CBlockIndex* NextSyncBlock(const CBlockIndex* pindex_prev) EXCLUSIVE_LOCKS_REQUIRED(cs_main)
@@ -157,10 +174,14 @@ void BaseIndex::ThreadSync()
 
 bool BaseIndex::Commit()
 {
+    // CommitInternal writes this block or a later one: a lock set from it
+    // never runs ahead of what is on disk.
+    const CBlockIndex* committing = m_best_block_index.load();
     CDBBatch batch(GetDB());
     if (!CommitInternal(batch) || !GetDB().WriteBatch(batch)) {
         return error("%s: Failed to commit latest %s state", __func__, GetName());
     }
+    if (UsesPruneLock()) SetPruneLockAt(committing);
     return true;
 }
 

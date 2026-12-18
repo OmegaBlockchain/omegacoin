@@ -11,6 +11,9 @@
 #include <threadinterrupt.h>
 #include <validationinterface.h>
 
+/** Blocks below an index's persisted position that its prune lock also keeps, for rewinds. */
+static constexpr int INDEX_PRUNE_LOCK_MARGIN = 10;
+
 class CBlockIndex;
 
 /**
@@ -94,6 +97,21 @@ protected:
     /// stops and the node keeps running. The default returns false, and the
     /// node shuts down as before.
     virtual bool HandleSyncReadFailure(const CBlockIndex* pindex) { return false; }
+
+    /// Blocks below this height are never indexed. If the index has nothing
+    /// above it yet, Init starts the sync there, so a pruned node needs no
+    /// older blocks. 0: from genesis.
+    virtual int SkipBelowHeight() const { return 0; }
+
+    /// True if the index holds an index prune lock (SetIndexPruneLock, under
+    /// GetName()) at its position on disk: set by Init and after each Commit.
+    /// An index returning true releases it in its own destructor and when it
+    /// disables itself.
+    virtual bool UsesPruneLock() const { return false; }
+
+    /// Set this index's prune lock for its persisted position: keep block and
+    /// undo data from the next block to index, less a margin for rewinds.
+    void SetPruneLockAt(const CBlockIndex* persisted);
 
     virtual DB& GetDB() const = 0;
 

@@ -3081,6 +3081,15 @@ static bool AddRoomNameFields(const uint256& txid, UniValue& obj, RoomTxKind& ki
     return true;
 }
 
+/** A room index that disabled itself (blocks it needs are pruned) has incomplete data: say so. */
+static void EnsureRoomIndexNotFailed()
+{
+    std::string reason;
+    if (g_smsgroomindex->IsFailed(&reason)) {
+        throw JSONRPCError(RPC_INTERNAL_ERROR, "SMSG room index is disabled: " + reason);
+    }
+}
+
 static UniValue smsglistrooms(const JSONRPCRequest &request)
 {
     if (request.fHelp || request.params.size() > 2)
@@ -3109,6 +3118,7 @@ static UniValue smsglistrooms(const JSONRPCRequest &request)
         throw JSONRPCError(RPC_INTERNAL_ERROR, "SMSG room index not available.");
 
     g_smsgroomindex->BlockUntilSyncedToCurrentChain();
+    EnsureRoomIndexNotFailed();
 
     uint32_t nFlagsFilter = 0;
     bool fFilter = false;
@@ -3178,6 +3188,7 @@ static UniValue smsggetroominfo(const JSONRPCRequest &request)
         throw JSONRPCError(RPC_INTERNAL_ERROR, "SMSG room index not available.");
 
     g_smsgroomindex->BlockUntilSyncedToCurrentChain();
+    EnsureRoomIndexNotFailed();
 
     uint256 txid = ParseHashV(request.params[0], "room_txid");
 
@@ -4074,6 +4085,7 @@ static UniValue smsgjoinroom(const JSONRPCRequest &request)
         throw JSONRPCError(RPC_INTERNAL_ERROR, "SMSG room index not available.");
 
     g_smsgroomindex->BlockUntilSyncedToCurrentChain();
+    EnsureRoomIndexNotFailed();
 
     uint256 txid = ParseHashV(request.params[0], "room_txid");
 

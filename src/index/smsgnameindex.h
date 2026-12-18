@@ -128,6 +128,17 @@ public:
     /** Height of the last applied block, -1 if none. */
     int AppliedHeight() const EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
 
+    /** The last applied block, nullptr if none. */
+    const CBlockIndex* AppliedBlock() const EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
+
+    /**
+     * Ready to answer queries: not disabled, and in step with the active chain.
+     * Never waits for a disabled or still-syncing index: either returns false
+     * at once with a reason. An index in sync waits at most for block
+     * notifications already queued (bounded: validation limits the queue).
+     */
+    bool CheckReady(std::string& error) EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
+
     /** Record for a normalised name, and the applied height it is valid at. */
     std::optional<roomnames::NameRecord> FindName(const std::string& normalised, int& applied_height) const EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
 

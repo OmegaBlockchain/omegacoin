@@ -513,6 +513,32 @@ int SmsgNameIndex::AppliedHeight() const
     return m_applied ? m_applied->nHeight : -1;
 }
 
+const CBlockIndex* SmsgNameIndex::AppliedBlock() const
+{
+    LOCK(m_mutex);
+    return m_applied;
+}
+
+bool SmsgNameIndex::CheckReady(std::string& error)
+{
+    std::string reason;
+    // Disabled first: an index that failed during its initial sync is not
+    // "still syncing", and a disabled index is never waited for.
+    if (IsFailed(&reason)) {
+        error = "Room name index is disabled until the next restart: " + reason;
+        return false;
+    }
+    if (!BlockUntilSyncedToCurrentChain()) { // returns at once while not synced
+        error = "Room name index is still syncing.";
+        return false;
+    }
+    if (IsFailed(&reason)) { // failed while catching up
+        error = "Room name index is disabled until the next restart: " + reason;
+        return false;
+    }
+    return true;
+}
+
 std::optional<roomnames::NameRecord> SmsgNameIndex::FindName(const std::string& normalised, int& applied_height) const
 {
     LOCK(m_mutex);

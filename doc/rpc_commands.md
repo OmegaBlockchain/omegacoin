@@ -425,7 +425,9 @@ themselves. Names are case-insensitive, and `-` and `_` count as spaces. Room
 names can hold any bytes: escape them before display. No RPC returns a private
 key. `smsgregistername`, `smsgupdatename` and `smsgadminname` refuse while the
 node is not in sync: in initial block download, with headers ahead of the tip,
-with no peers, or with the name index below the tip.
+with no peers, or with the name index not at the tip; and they send nothing
+if the tip changed while the transaction was built. A disabled or rebuilding
+index gives an error at once.
 
 | Command | Arguments | Description |
 |---------|-----------|-------------|

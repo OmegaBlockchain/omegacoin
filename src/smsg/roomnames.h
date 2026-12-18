@@ -48,6 +48,46 @@ static constexpr int NOT_ACTIVE = std::numeric_limits<int>::max();
  */
 bool CheckNetworkParams(const Params& params, bool is_regtest, std::string& error);
 
+/**
+ * What a node knows about its own sync state when asked to build a name
+ * transaction (R, U or A). A node that is behind can show an owned name as
+ * free, and the fee would be lost (spec §9.1).
+ */
+struct SyncState {
+    bool initial_block_download{false};
+    int tip_height{-1};                 //!< -1: no chain tip
+    int best_header_height{-1};         //!< -1: no header
+    bool best_header_more_work{false};  //!< the best header has more chain work than the tip
+    size_t peers{0};
+    int index_height{-1};               //!< the name index's applied height; -1: nothing applied
+    bool index_block_is_tip{false};     //!< the name index's applied block is the chain tip itself
+};
+
+enum class SyncRefusal {
+    NONE,
+    INITIAL_BLOCK_DOWNLOAD,
+    NO_TIP,
+    HEADERS_AHEAD,
+    INDEX_NOT_AT_TIP,
+    NO_PEERS,
+};
+
+/**
+ * Whether a name transaction may be built now. Checked in this order: initial
+ * block download, a chain tip, no header with more work than the tip, the
+ * name index at the tip's height, at least one peer. Returns NONE, or the
+ * first refusal with a message for the user.
+ *
+ * The index is compared by height: callers first wait for the index to be on
+ * the active chain (BlockUntilSyncedToCurrentChain), so equal heights mean the
+ * same block. An index above the tip (a reorganisation still being processed)
+ * is refused as well.
+ */
+SyncRefusal CheckSync(const SyncState& state, std::string& message);
+
+// Heights alone miss a same-height swap (a reorganisation to another block at
+// the tip's height): the index block is also compared with the tip itself.
+
 /** Maximum raw name length in bytes (spec §2.1). */
 static constexpr size_t MAX_NAME_BYTES = 64;
 

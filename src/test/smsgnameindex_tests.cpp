@@ -241,6 +241,16 @@ struct NameIndexSetup : public TestChain100Setup {
 
 BOOST_FIXTURE_TEST_SUITE(smsgnameindex_tests, NameIndexSetup)
 
+/** CheckReady fails with this reason, without waiting. */
+static void CheckNotReadyAtOnce(SmsgNameIndex& index, const std::string& expected)
+{
+    std::string error;
+    const int64_t start = GetTimeMillis();
+    BOOST_CHECK(!index.CheckReady(error));
+    BOOST_CHECK_MESSAGE(GetTimeMillis() - start < 1000, "CheckReady waited");
+    BOOST_CHECK_MESSAGE(error.find(expected) != std::string::npos, error);
+}
+
 BOOST_AUTO_TEST_CASE(regtest_params_match_documented_keys)
 {
     const roomnames::Params& p = Params().RoomNames();
@@ -520,6 +530,7 @@ BOOST_AUTO_TEST_CASE(failure_disables_index_not_node)
         BOOST_CHECK(reason.find("injected failure") != std::string::npos);
         int h = -1;
         BOOST_CHECK(!index.FindName("london", h));
+        CheckNotReadyAtOnce(index, "disabled until the next restart");
 
         // The node carries on.
         const int height = ::ChainActive().Height();
@@ -587,6 +598,32 @@ BOOST_AUTO_TEST_CASE(pending_changes_are_bounded)
     BOOST_CHECK(FreshSnapshot() == resumed);
 }
 
+// Name RPCs never wait for an index that is still syncing or disabled
+// (SmsgNameIndex::CheckReady): they get an error at once.
+BOOST_AUTO_TEST_CASE(check_ready_never_waits)
+{
+    Mine({RoomTx("London", alice, FEE)});
+    {
+        // Not started: in the state of an index still building (not synced).
+        SmsgNameIndex index(1 << 20, false, true);
+        CheckNotReadyAtOnce(index, "still syncing");
+    }
+    {
+        SmsgNameIndex index(1 << 20, false, true);
+        index.Start();
+        Sync(index);
+        std::string error;
+        BOOST_CHECK(index.CheckReady(error));
+        // A block notification still queued is waited for, then it is ready at that block.
+        Mine({RoomTx("Paris", bob, FEE)});
+        BOOST_CHECK(index.CheckReady(error));
+        BOOST_CHECK_EQUAL(index.AppliedHeight(), WITH_LOCK(cs_main, return ::ChainActive().Height()));
+        BOOST_CHECK(index.AppliedBlock() == WITH_LOCK(cs_main, return ::ChainActive().Tip()));
+        index.Stop();
+        SyncWithValidationInterfaceQueue();
+    }
+}
+
 BOOST_AUTO_TEST_CASE(unreadable_block_during_sync_disables_index_only)
 {
     Mine({RoomTx("London", alice, FEE)});
@@ -620,6 +657,8 @@ BOOST_AUTO_TEST_CASE(unreadable_block_during_sync_disables_index_only)
         BOOST_CHECK(index.IsFailed(&reason));
         BOOST_CHECK(reason.find("cannot be read") != std::string::npos);
         BOOST_CHECK(!index.BlockUntilSyncedToCurrentChain());
+        // Disabled during its initial sync: reported as disabled, not "still syncing", at once.
+        CheckNotReadyAtOnce(index, "disabled until the next restart");
         index.Stop();
         SyncWithValidationInterfaceQueue();
     }
@@ -666,6 +705,7 @@ BOOST_AUTO_TEST_CASE(pruned_block_at_start_disables_index_only)
         std::string reason;
         BOOST_CHECK(index.IsFailed(&reason));
         BOOST_CHECK(reason.find("pruned") != std::string::npos);
+        CheckNotReadyAtOnce(index, "disabled until the next restart");
         int h = -1;
         BOOST_CHECK(!index.FindName("london", h));
         index.Stop();

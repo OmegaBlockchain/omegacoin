@@ -24,11 +24,12 @@ from DIP0003Height (432 on regtest).
 
 from decimal import Decimal
 import hashlib
+import threading
 
 from test_framework.address import byte_to_base58
 from test_framework.authproxy import JSONRPCException
 from test_framework.test_framework import BitcoinTestFramework
-from test_framework.util import assert_equal, assert_raises_rpc_error
+from test_framework.util import assert_equal, assert_raises_rpc_error, get_rpc_proxy, wait_until
 
 LEASE, WINDOW, GRACE = 200, 20, 20
 FEE = Decimal("10")
@@ -100,6 +101,73 @@ class RoomNamesTest(BitcoinTestFramework):
         self.test_owner_keys_not_in_smsg()
         self.test_lists()
         self.test_batch()
+        self.test_chain_changed()
+
+    def register_during_delay(self, name, change_chain):
+        """smsgregistername on node 0 (started with -smsgnamesenddelay), with
+        change_chain() run while it waits before its final chain check."""
+        n0 = self.nodes[0]
+        rpc = get_rpc_proxy(n0.url, 0, timeout=120, coveragedir=n0.coverage_dir)
+        result = {}
+
+        def register():
+            try:
+                result["txid"] = rpc.smsgregistername(name)["txid"]
+            except JSONRPCException as e:
+                result["error"] = e.error
+
+        thread = threading.Thread(target=register)
+        with n0.assert_debug_log(["test delay: waiting 3000 ms before the final chain check"], timeout=60):
+            thread.start()
+        change_chain()
+        thread.join(timeout=120)
+        assert not thread.is_alive()
+        return result
+
+    def test_chain_changed(self):
+        n0, n1 = self.nodes[0], self.nodes[1]
+        self.log.info("Chain changed between the checks and sending: nothing is sent")
+        self.restart_node(0, ["-smsgnamesenddelay=3000"])
+        self.connect_nodes(0, 1)
+        self.connect_nodes(0, 2)
+        self.sync_blocks()
+
+        def same_height_swap():
+            height, old = n0.getblockcount(), n0.getbestblockhash()
+            n0.invalidateblock(old)
+            n0.generatetoaddress(1, n0.getnewaddress())  # another coinbase: another block
+            assert_equal(n0.getblockcount(), height)
+            assert n0.getbestblockhash() != old
+
+        def new_block():
+            n0.generatetoaddress(1, n0.getnewaddress())
+
+        for change in (same_height_swap, new_block):
+            result = self.register_during_delay("Vienna", change)
+            assert "txid" not in result, result
+            assert_equal(result["error"]["code"], -1)
+            assert "Chain changed while the transaction was being built; nothing was sent" in result["error"]["message"]
+            assert_equal(n0.getrawmempool(), [])
+            assert_equal(n0.smsgnameinfo("vienna")["state"], "free")
+
+        # The chain does not change: sent.
+        result = self.register_during_delay("Vienna", lambda: None)
+        assert "error" not in result, result
+        assert result["txid"] in n0.getrawmempool()
+        self.mine(n0)
+        assert_equal(self.same_on_both("vienna")["room_txid"], result["txid"])
+
+        self.restart_node(0, [])
+        self.connect_nodes(0, 1)
+        self.connect_nodes(0, 2)
+
+    @staticmethod
+    def index_ready(node):
+        try:
+            node.smsgnameinfo("rome")
+            return True
+        except JSONRPCException:
+            return False
 
     def test_sync_guard(self):
         n0, n1, n2 = self.nodes[0], self.nodes[1], self.nodes[2]
@@ -135,6 +203,7 @@ class RoomNamesTest(BitcoinTestFramework):
         n2.mocktime = tip_time + 3600
         self.restart_node(2, ["-maxtipage=60"])
         assert n2.getblockchaininfo()["initialblockdownload"]
+        wait_until(lambda: self.index_ready(n2), timeout=60)  # the guard runs once the index is ready
         assert_raises_rpc_error(-10, "still downloading blocks", n2.smsgregistername, "Rome")
         n2.mocktime = self.mocktime
         self.restart_node(2, [])

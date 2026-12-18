@@ -934,4 +934,96 @@ BOOST_AUTO_TEST_CASE(rewind_then_reconnect_is_deterministic)
     BOOST_CHECK(Serialise(b) == after);
 }
 
+// Sync guard for name transactions (spec §9.1): each condition alone, the
+// boundaries, the order, and the name index height injected.
+BOOST_AUTO_TEST_CASE(sync_guard)
+{
+    using roomnames::CheckSync;
+    using roomnames::SyncRefusal;
+    using roomnames::SyncState;
+
+    SyncState in_sync;
+    in_sync.tip_height = 1000;
+    in_sync.best_header_height = 1000;
+    in_sync.peers = 1;
+    in_sync.index_height = 1000;
+    in_sync.index_block_is_tip = true;
+    std::string msg = "stale";
+    BOOST_CHECK(CheckSync(in_sync, msg) == SyncRefusal::NONE);
+    BOOST_CHECK(msg.empty());
+
+    // Initial block download.
+    SyncState s = in_sync;
+    s.initial_block_download = true;
+    BOOST_CHECK(CheckSync(s, msg) == SyncRefusal::INITIAL_BLOCK_DOWNLOAD);
+    BOOST_CHECK(msg.find("still downloading blocks") != std::string::npos);
+
+    // No chain tip.
+    s = in_sync;
+    s.tip_height = -1;
+    s.index_height = -1;
+    BOOST_CHECK(CheckSync(s, msg) == SyncRefusal::NO_TIP);
+
+    // A header with more work than the tip; a higher header without more work is not.
+    s = in_sync;
+    s.best_header_height = 1001;
+    s.best_header_more_work = true;
+    BOOST_CHECK(CheckSync(s, msg) == SyncRefusal::HEADERS_AHEAD);
+    BOOST_CHECK_EQUAL(msg, "Omega Core knows block headers up to height 1001 but its chain tip is at 1000; "
+                           "names it shows as free may be taken. Try again once it is in sync.");
+    s.best_header_more_work = false;
+    BOOST_CHECK(CheckSync(s, msg) == SyncRefusal::NONE);
+
+    // Name index below the tip (injected heights), by one block and with nothing applied.
+    s = in_sync;
+    s.index_height = 999;
+    BOOST_CHECK(CheckSync(s, msg) == SyncRefusal::INDEX_NOT_AT_TIP);
+    BOOST_CHECK_EQUAL(msg, "The room name index is at height 999, below the chain tip at 1000; try again shortly.");
+    s.index_height = -1;
+    BOOST_CHECK(CheckSync(s, msg) == SyncRefusal::INDEX_NOT_AT_TIP);
+    BOOST_CHECK(msg.find("at height -1, below the chain tip at 1000") != std::string::npos);
+    // Above the tip: a reorganisation the index has not processed yet.
+    s.index_height = 1001;
+    BOOST_CHECK(CheckSync(s, msg) == SyncRefusal::INDEX_NOT_AT_TIP);
+    BOOST_CHECK(msg.find("above the chain tip") != std::string::npos);
+    // Same height, another block: a same-height swap the index has not processed.
+    s = in_sync;
+    s.index_block_is_tip = false;
+    BOOST_CHECK(CheckSync(s, msg) == SyncRefusal::INDEX_NOT_AT_TIP);
+    BOOST_CHECK(msg.find("at height 1000 on a different block from the chain tip") != std::string::npos);
+    // Genesis only: tip 0 with the index at 0 is in sync.
+    s = in_sync;
+    s.tip_height = s.best_header_height = s.index_height = 0;
+    BOOST_CHECK(CheckSync(s, msg) == SyncRefusal::NONE);
+
+    // No peers; one peer is enough.
+    s = in_sync;
+    s.peers = 0;
+    BOOST_CHECK(CheckSync(s, msg) == SyncRefusal::NO_PEERS);
+    BOOST_CHECK(msg.find("has no peers") != std::string::npos);
+    s.peers = 1;
+    BOOST_CHECK(CheckSync(s, msg) == SyncRefusal::NONE);
+
+    // Order: each refusal hides the ones after it.
+    s = in_sync;
+    s.initial_block_download = true;
+    s.best_header_more_work = true;
+    s.best_header_height = 2000;
+    s.index_height = 10;
+    s.peers = 0;
+    BOOST_CHECK(CheckSync(s, msg) == SyncRefusal::INITIAL_BLOCK_DOWNLOAD);
+    s.initial_block_download = false;
+    BOOST_CHECK(CheckSync(s, msg) == SyncRefusal::HEADERS_AHEAD);
+    s.best_header_more_work = false;
+    BOOST_CHECK(CheckSync(s, msg) == SyncRefusal::INDEX_NOT_AT_TIP);
+    s.index_height = s.tip_height;
+    s.index_block_is_tip = false;
+    BOOST_CHECK(CheckSync(s, msg) == SyncRefusal::INDEX_NOT_AT_TIP);
+    s.index_block_is_tip = true;
+    BOOST_CHECK(CheckSync(s, msg) == SyncRefusal::NO_PEERS);
+    s.peers = 8;
+    BOOST_CHECK(CheckSync(s, msg) == SyncRefusal::NONE);
+    BOOST_CHECK(msg.empty());
+}
+
 BOOST_AUTO_TEST_SUITE_END()

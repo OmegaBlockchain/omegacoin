@@ -8,6 +8,7 @@
 #include <evo/specialtx.h>
 #include <hash.h>
 #include <script/standard.h>
+#include <tinyformat.h>
 
 #include <stdexcept>
 
@@ -58,6 +59,44 @@ CScript OwnerScript(const std::vector<uint8_t>& owner_pubkey)
 }
 
 } // namespace
+
+SyncRefusal CheckSync(const SyncState& state, std::string& message)
+{
+    message.clear();
+    if (state.initial_block_download) {
+        message = "Omega Core is still downloading blocks; names it shows as free may be taken. Try again once it is in sync.";
+        return SyncRefusal::INITIAL_BLOCK_DOWNLOAD;
+    }
+    if (state.tip_height < 0) {
+        message = "Omega Core has no chain tip yet. Try again once it is in sync.";
+        return SyncRefusal::NO_TIP;
+    }
+    if (state.best_header_more_work) {
+        message = strprintf("Omega Core knows block headers up to height %d but its chain tip is at %d; names it shows as free may be taken. Try again once it is in sync.",
+                            state.best_header_height, state.tip_height);
+        return SyncRefusal::HEADERS_AHEAD;
+    }
+    if (state.index_height < state.tip_height) {
+        message = strprintf("The room name index is at height %d, below the chain tip at %d; try again shortly.",
+                            state.index_height, state.tip_height);
+        return SyncRefusal::INDEX_NOT_AT_TIP;
+    }
+    if (state.index_height > state.tip_height) {
+        message = strprintf("The room name index is at height %d, above the chain tip at %d (a reorganisation is being processed); try again shortly.",
+                            state.index_height, state.tip_height);
+        return SyncRefusal::INDEX_NOT_AT_TIP;
+    }
+    if (!state.index_block_is_tip) {
+        message = strprintf("The room name index is at height %d on a different block from the chain tip (a reorganisation is being processed); try again shortly.",
+                            state.index_height);
+        return SyncRefusal::INDEX_NOT_AT_TIP;
+    }
+    if (state.peers == 0) {
+        message = "Omega Core has no peers, so it cannot tell whether it is in sync. Try again once it is connected.";
+        return SyncRefusal::NO_PEERS;
+    }
+    return SyncRefusal::NONE;
+}
 
 bool CheckNetworkParams(const Params& params, bool is_regtest, std::string& error)
 {

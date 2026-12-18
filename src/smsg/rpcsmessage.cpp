@@ -3253,45 +3253,44 @@ static std::string NormaliseNameOrThrow(const UniValue& value)
 }
 
 /** Throw unless the name index is synced and usable. */
+/** Never waits for a disabled or still-syncing index (SmsgNameIndex::CheckReady). */
 static void EnsureNameIndexReady()
 {
     if (!g_smsgnameindex) throw JSONRPCError(RPC_MISC_ERROR, "Room name index not available.");
-    if (!g_smsgnameindex->BlockUntilSyncedToCurrentChain()) {
-        throw JSONRPCError(RPC_MISC_ERROR, "Room name index is still syncing.");
-    }
-    std::string reason;
-    if (g_smsgnameindex->IsFailed(&reason)) {
-        throw JSONRPCError(RPC_MISC_ERROR, "Room name index is disabled until the next restart: " + reason);
-    }
+    std::string error;
+    if (!g_smsgnameindex->CheckReady(error)) throw JSONRPCError(RPC_MISC_ERROR, error);
 }
 
 /**
  * Name transactions are built from this node's view: a node that is behind can
- * show an owned name as free, and its fee would be lost. Refuse until it is
- * connected and in sync: not in initial block download, no known header with
- * more work than the tip, at least one peer. (The name index being below the
- * tip is refused by EnsureNameIndexReady and NextNameHeightOrThrow.)
+ * show an owned name as free, and its fee would be lost. Collects the node's
+ * sync state for roomnames::CheckSync and throws its refusal. Call after
+ * EnsureNameIndexReady. Returns the chain tip the check saw: a transaction
+ * built from it is sent only if the tip is still the same (BroadcastRoomTx).
  */
-static void EnsureNodeInSyncForNames(const JSONRPCRequest& request)
+static uint256 EnsureNodeInSyncForNames(const JSONRPCRequest& request)
 {
+    roomnames::SyncState state;
+    uint256 tip_hash;
     {
-        LOCK(cs_main);
-        if (::ChainstateActive().IsInitialBlockDownload()) {
-            throw JSONRPCError(RPC_CLIENT_IN_INITIAL_DOWNLOAD,
-                "Omega Core is still downloading blocks; names it shows as free may be taken. Try again once it is in sync.");
-        }
+        LOCK(cs_main); // lock order: cs_main, then the index's own mutex
+        state.initial_block_download = ::ChainstateActive().IsInitialBlockDownload();
         const CBlockIndex* tip = ::ChainActive().Tip();
-        if (!tip || (pindexBestHeader && pindexBestHeader->nChainWork > tip->nChainWork)) {
-            throw JSONRPCError(RPC_CLIENT_IN_INITIAL_DOWNLOAD, strprintf(
-                "Omega Core knows block headers up to height %d but its chain tip is at %d; names it shows as free may be taken. Try again once it is in sync.",
-                pindexBestHeader ? pindexBestHeader->nHeight : -1, tip ? tip->nHeight : -1));
-        }
+        state.tip_height = tip ? tip->nHeight : -1;
+        state.best_header_height = pindexBestHeader ? pindexBestHeader->nHeight : -1;
+        state.best_header_more_work = tip && pindexBestHeader && pindexBestHeader->nChainWork > tip->nChainWork;
+        const CBlockIndex* applied = g_smsgnameindex ? g_smsgnameindex->AppliedBlock() : nullptr;
+        state.index_height = applied ? applied->nHeight : -1;
+        state.index_block_is_tip = tip && applied == tip;
+        if (tip) tip_hash = tip->GetBlockHash();
     }
     NodeContext& node = EnsureNodeContext(request.context);
-    if (!node.connman || node.connman->GetNodeCount(CConnman::CONNECTIONS_ALL) == 0) {
-        throw JSONRPCError(RPC_CLIENT_NOT_CONNECTED,
-            "Omega Core has no peers, so it cannot tell whether it is in sync. Try again once it is connected.");
-    }
+    state.peers = node.connman ? node.connman->GetNodeCount(CConnman::CONNECTIONS_ALL) : 0;
+
+    std::string message;
+    const roomnames::SyncRefusal refusal = roomnames::CheckSync(state, message);
+    if (refusal == roomnames::SyncRefusal::NONE) return tip_hash;
+    throw JSONRPCError(refusal == roomnames::SyncRefusal::NO_PEERS ? RPC_CLIENT_NOT_CONNECTED : RPC_CLIENT_IN_INITIAL_DOWNLOAD, message);
 }
 
 /** The current record of a name (nullopt if never registered) and the index height. Throws if the index fails meanwhile. */
@@ -3517,10 +3516,6 @@ static void EnsureNameNotInMempool(const JSONRPCRequest& request, const std::str
 static int NextNameHeightOrThrow(int index_height)
 {
     const int tip = WITH_LOCK(cs_main, return ::ChainActive().Height());
-    if (index_height < tip) {
-        throw JSONRPCError(RPC_CLIENT_IN_INITIAL_DOWNLOAD,
-            strprintf("The room name index is at height %d, below the chain tip at %d; try again shortly.", index_height, tip));
-    }
     if (index_height != tip) {
         throw JSONRPCError(RPC_MISC_ERROR, "The chain tip moved while reading the name index; try again.");
     }
@@ -3581,10 +3576,27 @@ static CMutableTransaction FundAndSignRoomTx(CWallet& wallet, const std::vector<
     return mtx;
 }
 
-static std::string BroadcastRoomTx(const JSONRPCRequest& request, const CMutableTransaction& mtx)
+/**
+ * Sends a name transaction built while the chain tip was expected_tip. If the
+ * tip changed since (a new block, or a same-height swap), the name state it
+ * was built from may be stale: nothing is sent. The change after sending is
+ * inherent (as for any transaction) and is not guarded.
+ */
+static std::string BroadcastRoomTx(const JSONRPCRequest& request, const CMutableTransaction& mtx, const uint256& expected_tip)
 {
+    if (Params().NetworkIDString() == CBaseChainParams::REGTEST) {
+        // Testing only: a window in which a test can change the chain.
+        const int64_t delay_ms = std::clamp<int64_t>(gArgs.GetArg("-smsgnamesenddelay", 0), 0, 60000);
+        if (delay_ms > 0) {
+            LogPrintf("%s: test delay: waiting %d ms before the final chain check\n", __func__, delay_ms);
+            UninterruptibleSleep(std::chrono::milliseconds{delay_ms});
+        }
+    }
     {
         LOCK(cs_main);
+        if (!::ChainActive().Tip() || ::ChainActive().Tip()->GetBlockHash() != expected_tip) {
+            throw JSONRPCError(RPC_MISC_ERROR, "Chain changed while the transaction was being built; nothing was sent. Try again.");
+        }
         CValidationState state;
         if (!CheckSpecialTx(CTransaction(mtx), ::ChainActive().Tip(), state, ::ChainstateActive().CoinsTip(), false)) {
             throw JSONRPCError(RPC_INTERNAL_ERROR, FormatStateMessage(state));
@@ -3664,8 +3676,8 @@ static UniValue smsgregistername(const JSONRPCRequest& request)
     const CAmount owner_coin = request.params[5].isNull() ? ROOM_OWNER_COIN_DEFAULT : AmountFromValue(request.params[5]);
 
     const roomnames::Params& params = Params().RoomNames();
-    EnsureNodeInSyncForNames(request);
     EnsureNameIndexReady();
+    const uint256 tip_hash = EnsureNodeInSyncForNames(request);
     pwallet->BlockUntilSyncedToCurrentChain();
     int height = -1;
     std::optional<roomnames::NameRecord> rec = FindNameOrThrow(normalised, height);
@@ -3728,7 +3740,7 @@ static UniValue smsgregistername(const JSONRPCRequest& request)
     LabelOwnerAddress(*pwallet, *owner, normalised);
     }
 
-    const std::string txid = BroadcastRoomTx(request, mtx);
+    const std::string txid = BroadcastRoomTx(request, mtx, tip_hash);
     const std::string topic = "omega.room." + txid.substr(0, 12);
     if (subscribe && smsg::fSecMsgEnabled) {
         std::string error;
@@ -3794,8 +3806,8 @@ static UniValue smsgupdatename(const JSONRPCRequest& request)
     const bool renew = !options["renew"].isNull() && options["renew"].get_bool();
 
     const roomnames::Params& params = Params().RoomNames();
-    EnsureNodeInSyncForNames(request);
     EnsureNameIndexReady();
+    const uint256 tip_hash = EnsureNodeInSyncForNames(request);
     pwallet->BlockUntilSyncedToCurrentChain();
     int height = -1;
     const std::optional<roomnames::NameRecord> rec = FindNameOrThrow(normalised, height);
@@ -3883,7 +3895,7 @@ static UniValue smsgupdatename(const JSONRPCRequest& request)
     LabelOwnerAddress(*pwallet, new_owner, normalised);
     }
 
-    const std::string txid = BroadcastRoomTx(request, mtx);
+    const std::string txid = BroadcastRoomTx(request, mtx, tip_hash);
 
     UniValue result(UniValue::VOBJ);
     result.pushKV("txid", txid);
@@ -3936,8 +3948,8 @@ static UniValue smsgadminname(const JSONRPCRequest& request)
     const CPubKey owner = ParseOwnerPubKey(request.params[1], "owner_pubkey");
 
     const roomnames::Params& params = Params().RoomNames();
-    EnsureNodeInSyncForNames(request);
     EnsureNameIndexReady();
+    EnsureNodeInSyncForNames(request); // builds an unsigned PSBT only: nothing is sent here
     pwallet->BlockUntilSyncedToCurrentChain();
     int height = -1;
     const std::optional<roomnames::NameRecord> rec = FindNameOrThrow(normalised, height);

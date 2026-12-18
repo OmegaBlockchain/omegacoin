@@ -262,6 +262,19 @@ fee values), and `test/lint/check-rpc-mappings.py` (does not parse
   header with more work than its tip, or while the name index is below the
   tip. Tested in `feature_room_names.py` (each condition) and
   `feature_room_names_crash.py` (refused right after the crash restart).
+  The four checks are one pure function, `roomnames::CheckSync`, unit-tested
+  in `room_names_tests/sync_guard` (with the index height injected: below,
+  above and at the tip). An index above the tip, during a reorganisation,
+  is refused too.
+  Same-height swap (Rob, 18 December 2026): the guard also compares the
+  index's block with the tip itself, and records the tip hash; `smsgregistername`
+  and `smsgupdatename` check it again just before sending and refuse with
+  "Chain changed …; try again" if it moved. The race after sending is
+  inherent and accepted. `smsgadminname` sends nothing (unsigned PSBT).
+  Tested with the regtest-only debug option `-smsgnamesenddelay`. Name RPCs
+  never wait for a disabled or rebuilding index (`SmsgNameIndex::CheckReady`,
+  unit test `check_ready_never_waits`); an index that fails during its
+  initial sync now reports "disabled", not "still syncing".
 * Release: room names go into the next release, inactive on mainnet. The
   activating change (3,600,000 and the real scripts) is its own small release
   later.

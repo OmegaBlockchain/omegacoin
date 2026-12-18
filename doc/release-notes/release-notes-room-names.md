@@ -40,8 +40,12 @@ asked. No RPC returns a private key.
 They also refuse while the node is not in sync, because a node that is behind
 can show an owned name as free, and the fee would be lost. They refuse in
 initial block download, when the node knows block headers with more work than
-its tip, when it has no peers, and while the name index is below the tip.
-`smsgnameinfo` and `smsglistnames` still answer, at the `height` they report.
+its tip, when it has no peers, and while the name index is not at the tip.
+If the chain tip changes while `smsgregistername` or `smsgupdatename` is
+building its transaction, nothing is sent ("Chain changed …; try again").
+A disabled or rebuilding name index gives an error at once; no name RPC
+waits for it. `smsgnameinfo` and `smsglistnames` still answer, at the
+`height` they report.
 
 ## Changed RPCs
 

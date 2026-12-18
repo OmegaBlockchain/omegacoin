@@ -81,7 +81,9 @@ BOOST_AUTO_TEST_CASE(bloom_create_insert_serialize_with_tweak)
 
 BOOST_AUTO_TEST_CASE(bloom_create_insert_key)
 {
-    std::string strSecret = std::string("7sQb6QHALg4XyHsJHsSNXnEHGhZfzTTUPJXJqaqK7CavQkiL9Ms");
+    // Same secret as upstream (Dash prefix 204: 7sQb6QHALg4XyHsJHsSNXnEHGhZfzTTUPJXJqaqK7CavQkiL9Ms),
+    // re-encoded with Omega's mainnet SECRET_KEY prefix 125.
+    std::string strSecret = std::string("5DqnA5pe24deKUxag5QSBSs6vguwdptJDovoZkVVaS4HRYkeaPh");
     CKey key = DecodeSecret(strSecret);
     CPubKey pubkey = key.GetPubKey();
     std::vector<unsigned char> vchPubKey(pubkey.begin(), pubkey.end());

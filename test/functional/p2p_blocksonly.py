@@ -4,6 +4,8 @@
 # file COPYING or http://www.opensource.org/licenses/mit-license.php.
 """Test p2p blocksonly"""
 
+from decimal import Decimal
+
 from test_framework.messages import msg_tx, CTransaction, FromHex
 from test_framework.mininode import P2PInterface
 from test_framework.test_framework import BitcoinTestFramework
@@ -27,7 +29,8 @@ class P2PBlocksOnly(BitcoinTestFramework):
                 'vout': 0
             }],
             outputs=[{
-                self.nodes[0].get_deterministic_priv_key()[0]: 500 - 0.00125
+                # The coin's own value (Omega's block 1 pays the premine, not 500).
+                self.nodes[0].get_deterministic_priv_key()[0]: prevtx['vout'][0]['value'] - Decimal('0.00125')
             }],
         )
         sigtx = self.nodes[0].signrawtransactionwithkey(

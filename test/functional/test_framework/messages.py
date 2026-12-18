@@ -32,7 +32,10 @@ from test_framework.util import hex_str_to_bytes, assert_equal
 import dash_hash
 
 MIN_VERSION_SUPPORTED = 60001
-MY_VERSION = 70228  # SMNLE_VERSIONED_PROTO_VERSION
+# MIN_PEER_PROTO_VERSION (and FORK_3200000_MIN_PROTO_VERSION, enforced from
+# regtest height 1): the node disconnects lower versions. Kept below
+# MIN_SMSG_PROTO_VERSION (70234) so test peers get no SMSG traffic.
+MY_VERSION = 70232  # MIN_PEER_PROTO_VERSION
 MY_SUBVERSION = b"/python-mininode-tester:0.0.3%s/"
 MY_RELAY = 1 # from version 70001 onwards, fRelay should be appended to version messages (BIP37)
 
@@ -50,6 +53,7 @@ NODE_BLOOM = (1 << 2)
 NODE_COMPACT_FILTERS = (1 << 6)
 NODE_NETWORK_LIMITED = (1 << 10)
 NODE_HEADERS_COMPRESSED = (1 << 11)
+NODE_SMSG = (1 << 24)  # src/protocol.h
 
 MSG_TX = 1
 MSG_BLOCK = 2

@@ -58,7 +58,8 @@ def mine_large_blocks(node, n):
         block.solve()
 
         # Submit to the node
-        node.submitblock(ToHex(block))
+        res = node.submitblock(ToHex(block))
+        assert res is None, "large block at height %d rejected: %s" % (height, res)
 
         previousblockhash = block.sha256
         height += 1

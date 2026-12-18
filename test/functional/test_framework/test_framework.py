@@ -1362,6 +1362,16 @@ class DashTestFramework(BitcoinTestFramework):
         self.wait_for_sporks_same()
         self.bump_mocktime(1)
 
+        # masternodelist reports WAITING_CONFIRMATION until a registration's
+        # confirmedHash is set, one block after nMasternodeMinimumConfirmations
+        # (1 on regtest); such a masternode cannot join quorums either.
+        for _ in range(5):
+            if all(s == 'ENABLED' for s in self.nodes[0].masternodelist("status").values()):
+                break
+            self.bump_mocktime(1)
+            self.nodes[0].generate(1)
+            self.sync_blocks()
+
         mn_info = self.nodes[0].masternodelist("status")
         assert len(mn_info) == self.mn_count
         for status in mn_info.values():

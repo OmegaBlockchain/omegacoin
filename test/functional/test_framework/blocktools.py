@@ -46,6 +46,26 @@ def script_BIP34_coinbase_height(height):
     return CScript([CScriptNum(height)])
 
 
+def get_regtest_block_subsidy(height):
+    """Omega's regtest block subsidy (GetBlockSubsidy in src/validation.cpp,
+    without the superblock part) for the block at this height, in satoshis.
+    Regtest: nSubsidyHalvingInterval 150, nBudgetPaymentsStartBlock 1000."""
+    prev = height - 1
+    tiers = [(1, 580000), (1000, 10), (10000, 15), (20000, 30), (30000, 50), (50000, 75),
+             (60000, 100), (75000, 135), (95000, 170), (125000, 195), (145000, 81),
+             (175000, 41), (200000, 21)]
+    base = next((coins for limit, coins in tiers if prev < limit), None)
+    # Above 200000 the subsidy depends on the difficulty: not modelled.
+    assert base is not None, "subsidy above height 200000 is not modelled"
+    subsidy = base * COIN
+    i = 150
+    while i <= prev:
+        subsidy = int(subsidy - subsidy / 3.3)  # as the C++ double arithmetic
+        i += 150
+    if prev > 1000:
+        subsidy -= subsidy // 10
+    return subsidy
+
 def create_coinbase(height, pubkey=None, dip4_activated=False):
     """Create a coinbase transaction, assuming no miner fees.
 
@@ -54,9 +74,7 @@ def create_coinbase(height, pubkey=None, dip4_activated=False):
     coinbase = CTransaction()
     coinbase.vin.append(CTxIn(COutPoint(0, 0xffffffff), script_BIP34_coinbase_height(height), 0xffffffff))
     coinbaseoutput = CTxOut()
-    coinbaseoutput.nValue = 500 * COIN
-    halvings = int(height / 150)  # regtest
-    coinbaseoutput.nValue >>= halvings
+    coinbaseoutput.nValue = get_regtest_block_subsidy(height)
     if (pubkey is not None):
         coinbaseoutput.scriptPubKey = CScript([pubkey, OP_CHECKSIG])
     else:

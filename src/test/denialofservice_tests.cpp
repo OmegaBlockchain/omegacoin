@@ -21,6 +21,7 @@
 
 #include <test/util/setup_common.h>
 
+#include <limits>
 #include <stdint.h>
 
 #include <boost/test/unit_test.hpp>
@@ -385,6 +386,17 @@ BOOST_AUTO_TEST_CASE(DoS_mapOrphans)
     FillableSigningProvider keystore;
     BOOST_CHECK(keystore.AddKey(key));
 
+    // Serialized sizes of the orphans stored (as TxOrphanage counts them):
+    // LimitOrphans limits bytes, not a count.
+    unsigned int min_size = std::numeric_limits<unsigned int>::max();
+    unsigned int max_size = 0;
+    auto add = [&](const CTransactionRef& tx, NodeId peer) {
+        if (!orphanage.AddTx(tx, peer)) return;
+        const unsigned int sz = GetSerializeSize(*tx, CTransaction::CURRENT_VERSION);
+        min_size = std::min(min_size, sz);
+        max_size = std::max(max_size, sz);
+    };
+
     // 50 orphan transactions:
     std::vector<CTransactionRef> baseOrphans;
     for (int i = 0; i < 50; i++)
@@ -399,7 +411,7 @@ BOOST_AUTO_TEST_CASE(DoS_mapOrphans)
         tx.vout[0].scriptPubKey = GetScriptForDestination(PKHash(key.GetPubKey()));
 
         auto ref = MakeTransactionRef(tx);
-        orphanage.AddTx(ref, i);
+        add(ref, i);
         baseOrphans.push_back(ref);
     }
 
@@ -417,7 +429,7 @@ BOOST_AUTO_TEST_CASE(DoS_mapOrphans)
         tx.vout[0].scriptPubKey = GetScriptForDestination(PKHash(key.GetPubKey()));
         BOOST_CHECK(SignSignature(keystore, *txPrev, tx, 0, SIGHASH_ALL));
 
-        orphanage.AddTx(MakeTransactionRef(tx), i);
+        add(MakeTransactionRef(tx), i);
     }
 
     // This really-big orphan should be ignored:
@@ -452,13 +464,19 @@ BOOST_AUTO_TEST_CASE(DoS_mapOrphans)
         BOOST_CHECK(orphanage.Size() < sizeBefore);
     }
 
-    // Test LimitOrphans(): small byte limits force eviction
-    // Small txs are ~200 bytes; limits of 40*200 and 10*200 mirror the original
-    // LimitOrphanTxSize(40) / LimitOrphanTxSize(10) byte-limit semantics.
-    orphanage.LimitOrphans(40 * 200);
-    BOOST_CHECK(orphanage.Size() <= 40);
-    orphanage.LimitOrphans(10 * 200);
-    BOOST_CHECK(orphanage.Size() <= 10);
+    // Test LimitOrphans(): a byte limit (b7c11b02e). Eviction stops as soon as
+    // the total is within the limit, so afterwards
+    //   limit - max_size < total <= limit,  count * min_size <= total <= count * max_size.
+    // The lower bound also rules out a count limit of limit / 200.
+    BOOST_REQUIRE(min_size > 0 && min_size < max_size);
+    // Limits in units of the smallest orphan, so that both force eviction.
+    for (const unsigned int limit : {40 * min_size, 10 * min_size}) {
+        BOOST_REQUIRE(orphanage.Size() * min_size > limit); // eviction is needed
+        orphanage.LimitOrphans(limit);
+        const size_t count = orphanage.Size();
+        BOOST_CHECK_MESSAGE(count * min_size <= limit, "limit " << limit << ": " << count << " orphans left");
+        BOOST_CHECK_MESSAGE(count * max_size + max_size > limit, "limit " << limit << ": " << count << " orphans left");
+    }
     orphanage.LimitOrphans(0);
     BOOST_CHECK(orphanage.Size() == 0);
 }

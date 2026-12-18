@@ -185,7 +185,9 @@ class BlockchainTest(BitcoinTestFramework):
         node = self.nodes[0]
         res = node.gettxoutsetinfo()
 
-        assert_equal(res['total_amount'], Decimal('98214.28571450'))
+        # Omega regtest: the 580,000 premine at block 1, then 10 OMEGA a block,
+        # decaying (6.97 at block 200); the sum of the 200 coinbase outputs.
+        assert_equal(res['total_amount'], Decimal('581838.48484800'))
         assert_equal(res['transactions'], 200)
         assert_equal(res['height'], 200)
         assert_equal(res['txouts'], 200)

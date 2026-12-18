@@ -354,6 +354,46 @@ Functional, `--extended`: 153 passed, 36 failed, 3 skipped (`interface_zmq`,
 | `tool_wallet` | hard-codes `src/dash-wallet` (Omega: `omega-wallet`) |
 | `p2p_addrv2_relay` | passes alone: intermittent under `--jobs=4` |
 
+Baseline at `dcbd2dd` (version bump before this task, 18 December 2026)
+------------------------------------------------------------------------
+
+Detached worktree and its own out-of-tree build, same commands as above
+(functional `--extended`, `--jobs=3`; unit per file, suites joined with `:`).
+
+* Functional: 90 fail at `dcbd2dd`, 36 at `bae161c5f`. Every test failing
+  at `bae161c5f` also fails at `dcbd2dd`; none fails at HEAD and passes at
+  `dcbd2dd`.
+* Unit: 22 files fail at `dcbd2dd`, 16 at HEAD; compared case by case, no
+  case fails at HEAD and passes at `dcbd2dd`. `killswitch_tests` at
+  `dcbd2dd` fails on `smsgbucketindex` and `smsgbucketmessages` only;
+  `miner_tests` takes about 30 minutes and fails 118 checks at both.
+
+`feature_dbcrash` (fails 3 of 3 at HEAD and 3 of 3 at `dcbd2dd`, each run
+a different seed). Cause, two older pieces together:
+
+1. `e60dc000c` (22 April 2026, "improved crash and recovery handling"):
+   after an unclean shutdown (marker `<datadir>/.startup-incomplete`,
+   written at every start, cleared at the end of `Shutdown()`),
+   `RewindBlockDatabase` disconnects up to 20 blocks at startup. Each
+   `DisconnectTip` can flush the coins cache, non-atomically.
+2. Dash `e91f9503c` (2020): `ReplayBlocks` refuses to recover an
+   interrupted flush whose new head is not a descendant of the old head
+   ("recovery from a db crash during a fork is not supported yet"). Dash
+   kept its test passing by disabling the test's reorgs; it never rewinds.
+
+A crash during the startup rewind leaves the coins DB between two heads
+with the new one below the old; every later start refuses, and the node
+needs `-reindex-chainstate`. In production: a power cut during the restart
+after a power cut. The node also hung for 8 minutes in shutdown after the
+failed start ("Waiting for HTTP event thread to exit") while the test's
+RPC client held a connection. Check: a scratch copy of the test that
+deletes the marker before each restart (so no rewind) passes 2 of 2. Not fixed;
+awaiting Rob.
+
+`validation_chainstate_tests` segfault: fixed (Rob's item 3).
+`BlockManager::FlushBlockFile` returns when `m_blockfile_info` is empty
+and asserts `m_last_blockfile` is in range, as Bitcoin Core does.
+
 10. Decisions (Rob, review of steps 2 and 3, 17 December 2026)
 -------------------------------------------------------------
 

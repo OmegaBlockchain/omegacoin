@@ -121,6 +121,7 @@ BITCOIN_TESTS =\
   test/msganchor_tests.cpp \
   test/dbwrapper_tests.cpp \
   test/validation_tests.cpp \
+  test/masternode_payment_tests.cpp \
   test/mempool_tests.cpp \
   test/merkle_tests.cpp \
   test/merkleblock_tests.cpp \

@@ -138,68 +138,12 @@ def get_legacy_sigopcount_tx(tx, accurate=True):
         count += CScript(j.scriptSig).GetSigOpCount(accurate)
     return count
 
-# Identical to GetMasternodePayment in C++ code
 def get_masternode_payment(nHeight, blockValue, nReallocActivationHeight):
-    ret = int(blockValue / 5)
-
-    nMNPIBlock = 350
-    nMNPIPeriod = 10
-
-    if nHeight > nMNPIBlock:
-        ret += int(blockValue / 20)
-    if nHeight > nMNPIBlock+(nMNPIPeriod* 1):
-        ret += int(blockValue / 20)
-    if nHeight > nMNPIBlock+(nMNPIPeriod* 2):
-        ret += int(blockValue / 20)
-    if nHeight > nMNPIBlock+(nMNPIPeriod* 3):
-        ret += int(blockValue / 40)
-    if nHeight > nMNPIBlock+(nMNPIPeriod* 4):
-        ret += int(blockValue / 40)
-    if nHeight > nMNPIBlock+(nMNPIPeriod* 5):
-        ret += int(blockValue / 40)
-    if nHeight > nMNPIBlock+(nMNPIPeriod* 6):
-        ret += int(blockValue / 40)
-    if nHeight > nMNPIBlock+(nMNPIPeriod* 7):
-        ret += int(blockValue / 40)
-    if nHeight > nMNPIBlock+(nMNPIPeriod* 9):
-        ret += int(blockValue / 40)
-
-    if nHeight < nReallocActivationHeight:
-        # Block Reward Realocation is not activated yet, nothing to do
-        return ret
-
-    nSuperblockCycle = 10
-    # Actual realocation starts in the cycle next to one activation happens in
-    nReallocStart = nReallocActivationHeight - nReallocActivationHeight % nSuperblockCycle + nSuperblockCycle
-
-    if nHeight < nReallocStart:
-        # Activated but we have to wait for the next cycle to start realocation, nothing to do
-        return ret
-
-    # Periods used to reallocate the masternode reward from 50% to 60%
-    vecPeriods = [
-        513, # Period 1:  51.3%
-        526, # Period 2:  52.6%
-        533, # Period 3:  53.3%
-        540, # Period 4:  54%
-        546, # Period 5:  54.6%
-        552, # Period 6:  55.2%
-        557, # Period 7:  55.7%
-        562, # Period 8:  56.2%
-        567, # Period 9:  56.7%
-        572, # Period 10: 57.2%
-        577, # Period 11: 57.7%
-        582, # Period 12: 58.2%
-        585, # Period 13: 58.5%
-        588, # Period 14: 58.8%
-        591, # Period 15: 59.1%
-        594, # Period 16: 59.4%
-        597, # Period 17: 59.7%
-        599, # Period 18: 59.9%
-        600  # Period 19: 60%
-    ]
-
-    nReallocCycle = nSuperblockCycle * 3
-    nCurrentPeriod = min(int((nHeight - nReallocStart) / nReallocCycle), len(vecPeriods) - 1)
-
-    return int(blockValue * vecPeriods[nCurrentPeriod] / 1000)
+    """Omega's GetMasternodePayment (src/validation.cpp): 80 % of the block value, 50 % above
+    height 33000, 30 % above 66000. Like the C++, it multiplies by a double and truncates, and
+    it ignores nReallocActivationHeight: block reward reallocation has no effect in Omega."""
+    if nHeight > 66000:
+        return int(blockValue * 0.30)
+    if nHeight > 33000:
+        return int(blockValue * 0.50)
+    return int(blockValue * 0.80)

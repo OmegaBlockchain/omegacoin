@@ -877,13 +877,10 @@ BOOST_AUTO_TEST_CASE(mn_liveness_params)
     auto test = CreateChainParams(CBaseChainParams::TESTNET)->GetConsensus();
     BOOST_CHECK_EQUAL(test.nSuperblockCycle, 24);
     BOOST_CHECK_EQUAL(test.nMNLivenessLookback, 2880);
-    for (const int h : {0, test.nHPMasternodeHeight, 1000000, max - 1}) {
-        CheckLiveness(test.MNLiveness(h), 12, 6, 24, 3); // as released
+    BOOST_CHECK_EQUAL(test.nMNLivenessLookbackHeight, 0); // restarted from genesis
+    for (const int h : {0, test.nHPMasternodeHeight, test.nHPMasternodeHeight + 1, 1440, 1000000, max}) {
+        CheckLiveness(test.MNLiveness(h), 2880, 1440, 5760, 720);
     }
-    test.nMNLivenessLookbackHeight = 500000; // stand-in for the chosen height
-    CheckLiveness(test.MNLiveness(499999), 12, 6, 24, 3);
-    CheckLiveness(test.MNLiveness(500000), 2880, 1440, 5760, 720);
-    CheckLiveness(test.MNLiveness(max), 2880, 1440, 5760, 720);
 
     gArgs.SoftSetBoolArg("-devnet", true);
     const auto dev = CreateChainParams(CBaseChainParams::DEVNET)->GetConsensus();

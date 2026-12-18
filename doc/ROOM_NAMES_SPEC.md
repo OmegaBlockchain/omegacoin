@@ -25,13 +25,13 @@ that commit; re-check them if the code has moved on.
 
 | Name | Mainnet | Testnet | Regtest | Meaning |
 |------|---------|---------|---------|---------|
-| `nRoomNamesHeight` | **TBD by Rob** | TBD | 1 | First height at which room transactions take part in names. Earlier rooms keep working as rooms and own no names. |
+| `nRoomNamesHeight` | **TBD by Rob** | 100 (testnet restarts from genesis) | 1 | First height at which room transactions take part in names. Earlier rooms keep working as rooms and own no names. |
 | `nRoomNameFee` | 10 OMEGA | 10 OMEGA | 10 OMEGA | Paid per registration and per renewal to the budget script. |
-| `budgetScript` | **placeholder** | placeholder | test key | Budget wallet. A P2SH 2-of-3 multisig is recommended. |
-| `adminScript` | **placeholder** | placeholder | test key | Admin override address. P2SH 2-of-3 multisig, keys held offline. |
-| `nRoomNameLease` | 525 600 | 525 600 | 200 | One year of blocks. |
-| `nRoomNameRenewWindow` | 43 200 | 43 200 | 20 | Renewal opens this many blocks before expiry (30 days). |
-| `nRoomNameGrace` | 43 200 | 43 200 | 20 | Owner-only renewal after expiry (30 days). |
+| `budgetScript` | **placeholder** | test key | test key | Budget wallet. A P2SH 2-of-3 multisig is recommended. |
+| `adminScript` | **placeholder** | test keys | test key | Admin override address. P2SH 2-of-3 multisig, keys held offline. |
+| `nRoomNameLease` | 525 600 | 1 440 | 200 | One year of blocks (testnet: a day). |
+| `nRoomNameRenewWindow` | 43 200 | 120 | 20 | Renewal opens this many blocks before expiry (30 days). |
+| `nRoomNameGrace` | 43 200 | 120 | 20 | Owner-only renewal after expiry (30 days). |
 
 Changing any value later is a new rule version with its own activation height.
 

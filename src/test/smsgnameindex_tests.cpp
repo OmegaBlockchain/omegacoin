@@ -267,11 +267,34 @@ BOOST_AUTO_TEST_CASE(regtest_params_match_documented_keys)
     BOOST_CHECK_EQUAL(SmsgNameIndex::StartHeight(), 1);
 }
 
-BOOST_AUTO_TEST_CASE(mainnet_and_testnet_names_stay_inactive_with_placeholders)
+// Testnet is restarted from genesis: names active from the room height with
+// public test keys, as on regtest, and short leases (a day).
+BOOST_AUTO_TEST_CASE(testnet_params_match_documented_keys)
 {
-    for (const std::string& chain : {CBaseChainParams::MAIN, CBaseChainParams::TESTNET}) {
-        BOOST_TEST_MESSAGE(chain);
-        const auto params = CreateChainParams(chain);
+    const auto params = CreateChainParams(CBaseChainParams::TESTNET);
+    const roomnames::Params& p = params->RoomNames();
+    BOOST_CHECK_EQUAL(p.nRoomNamesHeight, 100);
+    BOOST_CHECK_EQUAL(p.nRoomNamesHeight, params->GetConsensus().nSmsgRoomHeight);
+    BOOST_CHECK(p.budgetScript == P2PKH(KeyFromLabel("omega testnet room names budget")));
+    std::vector<CPubKey> admin_keys;
+    for (int i = 1; i <= 3; ++i) admin_keys.push_back(KeyFromLabel("omega testnet room names admin " + std::to_string(i)).GetPubKey());
+    BOOST_CHECK(p.adminScript == GetScriptForDestination(ScriptHash(GetScriptForMultisig(2, admin_keys))));
+    // Not the regtest keys.
+    BOOST_CHECK(p.budgetScript != Params().RoomNames().budgetScript);
+    BOOST_CHECK(p.adminScript != Params().RoomNames().adminScript);
+    std::string error;
+    BOOST_CHECK(roomnames::CheckNetworkParams(p, false, error));
+    BOOST_CHECK_EQUAL(p.nRoomNameFee, FEE);
+    BOOST_CHECK_EQUAL(p.nLease, 1440);
+    BOOST_CHECK_EQUAL(p.nRenewWindow, 120);
+    BOOST_CHECK_EQUAL(p.nGrace, 120);
+    BOOST_CHECK_EQUAL(params->SmsgRoomIndexFloor(), 100);
+}
+
+BOOST_AUTO_TEST_CASE(mainnet_names_stay_inactive_with_placeholders)
+{
+    {
+        const auto params = CreateChainParams(CBaseChainParams::MAIN);
         const roomnames::Params& p = params->RoomNames();
         // Review decision: never set nRoomNamesHeight while a script is a placeholder.
         if (p.budgetScript.empty() || p.adminScript.empty()) {

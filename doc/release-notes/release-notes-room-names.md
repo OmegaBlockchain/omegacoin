@@ -9,10 +9,13 @@ no consensus rule**: name ownership is an index over the existing room
 transactions (type 8), computed the same way by every node. The rules are in
 `doc/ROOM_NAMES_SPEC.md`.
 
-**Not active yet on mainnet or testnet.** The activation height and the budget
-and admin scripts come in a later release. Until then the new RPCs refuse to
-register, renew or override names, and every room stays a plain room. On
-regtest, names are active from height 1.
+**Not active yet on mainnet.** The activation height and the budget and admin
+scripts come in a later release. Until then the new RPCs refuse to register,
+renew or override names, and every room stays a plain room. On testnet,
+which is restarted from genesis, names are active from height 100 (with
+rooms), with public test keys for the budget and admin scripts (anyone can
+act as budget or admin there) and short leases: 1,440 blocks (a day),
+renewal window and grace 120 blocks each. On regtest, names are active from height 1.
 
 ## New RPCs
 
@@ -113,10 +116,8 @@ name: rooms can carry any bytes.
   purge).
   - Mainnet: unchanged: lookback 17,500, check every 8,750, grace 35,000
     (4,375 after the purge).
-  - Testnet: from a testnet height still to be chosen, lookback about two
-    days (2,880), a daily check and four days' grace. Below it the old
-    values (12 / 6 / 24), so that reindexing testnet still accepts old
-    blocks. Until the height is set, nothing changes on testnet.
+  - Testnet: from genesis (testnet is restarted from genesis), lookback
+    about two days (2,880), a daily check and four days' grace.
   - Regtest: off by default (the 5-block lookback banned most test
     masternodes); `-mnlivenesslookback=<n>` switches it on.
 - **Index initial sync saved its position one block ahead.** During the

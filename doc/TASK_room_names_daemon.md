@@ -216,8 +216,8 @@ Masternode tests still failing with the setup change (investigated 18 Dec):
   members (`feature_llmq_is_migration`, `feature_llmq_data_recovery`). Fixed
   (Rob, 18 Dec): own consensus parameter `nMNLivenessLookback` from
   `nMNLivenessLookbackHeight`, the old rule below it. Mainnet 17,500 from 0
-  (unchanged, asserted equal to 35000 / 2); testnet 2,880 from a future
-  height (TODO(Rob): testnet tip + 1,440; until then unchanged); devnet
+  (unchanged, asserted equal to 35000 / 2); testnet 2,880 from 0 (Rob:
+  testnet is restarted from genesis, no history to protect); devnet
   unchanged; regtest off, `-mnlivenesslookback=<n>` switches it on. From the
   same height the check interval is lookback / 2 and the registration grace
   2 × lookback (lookback / 4 after the purge), Rob, 18 Dec: mainnet stays
@@ -238,12 +238,25 @@ Masternode tests still failing with the setup change (investigated 18 Dec):
   blocks in a row, the test expected 4. HPMN `voting_weight` (consecutive
   payments) is 10, changed in the same commit; confirmed by Rob (payments
   proportional to collateral). Test updated.
-* `feature_llmq_simplepose` (open): after repair, the isolated masternode
-  does not resync. The test's 601 s mocktime jump exceeds the block download
-  timeout (60 s on regtest) while a block is in flight from node 0, its only
-  full-relay peer, which is then disconnected. It was requesting one block
-  per round trip. Part of the timeout code is from b7c11b02e; not yet known
-  whether the rewrite changed this.
+* `feature_llmq_simplepose`: two causes.
+  1. `force_old_mn_proto` restarts a masternode with `-pushversion=70216`.
+     Below MIN_PEER_PROTO_VERSION (70232, 671ef20b6) node 0 disconnects it
+     ("obsolete version"), so it has no peers and is never PoSe-punished.
+     Test changed to 70232 (connectable, below MIN_MASTERNODE_PROTO_VERSION
+     70233 for DKGs); confirmed by Rob, 18 December.
+  2. Intermittent: b7c11b02e moved the block download timeout
+     (nDownloadingSince and its check) from real time (GetTimeMicros) to
+     mockable time (GetTime<>). The test's 601 s mocktime jumps, taken while
+     a block is in flight, disconnect the only block peer ("Timeout
+     downloading block"), leaving a node with no peers. Production is
+     unaffected without mocktime (`setmocktime` is regtest-only; the
+     debug-only `-mocktime` startup option works on any network and freezes
+     the timeout). With the timeout back on real
+     time (experiment only, not applied) the test passed 2 of 2. Rob, 18
+     December: keep the node code (live nodes never run on mock time); fix
+     the test. `sync_blocks_before_jump()` syncs the connected nodes before
+     each 601 s jump; passes 3 of 3. Other tests that jump mocktime while
+     blocks are in flight can fail the same way.
 * `rpc_net`: passes alone; the failure was an RPC port clash in parallel
   runs.
 
@@ -292,8 +305,7 @@ fee values), and `test/lint/check-rpc-mappings.py` (does not parse
   (txid `40e9e46fb1f16a1a804dd498cba5e5cbc9b9c58ecfa745f67f95fd19a6fefd1f`).
 * OD-01: mainnet `nRoomNamesHeight` = 3 600 000, after the 3 580 000
   stall-recovery fork (`nPowEmergencyHeight`), about 60 days at target
-  spacing. Testnet: about 1 440 blocks above the testnet tip (Rob sends the
-  tip).
+  spacing. Testnet: superseded, see the 18 December decision below.
 * Two values per network in chainparams, never hard-coded: the room index
   prune floor (mainnet 3 508 843) and `nRoomNamesHeight`. The name rules
   only need undo data from `nRoomNamesHeight` onwards.
@@ -310,6 +322,15 @@ fee values), and `test/lint/check-rpc-mappings.py` (does not parse
   placeholder.
 * Testnet: activate with throwaway 2-of-3 test scripts to rehearse before
   mainnet. Rob sends the scripts and the testnet tip.
+  Superseded (Rob, 18 December 2026): testnet is restarted from genesis each
+  time, so there is no history to protect. `nRoomNamesHeight` = 100 (=
+  `nSmsgRoomHeight`), short leases so the lifecycle can be rehearsed in a
+  day (lease 1 440, renewal window 120, grace 120), and fixed public test
+  keys as on
+  regtest: private key = SHA256("omega testnet room names <label>"), labels
+  `budget`, `admin 1` to `admin 3` (P2PKH budget, P2SH 2-of-3 admin). Unit
+  test `testnet_params_match_documented_keys`. The liveness ban change
+  height is 0 for the same reason.
 * `smsgadminname` also refuses when tip + 1 < `nRoomNamesHeight`.
 * Pruning, for now: if pruning removes block data the name index still
   needs, disable only the index, log it and keep the node running, as with
@@ -369,7 +390,8 @@ fee values), and `test/lint/check-rpc-mappings.py` (does not parse
 * Release: room names go into the next release, inactive on mainnet. The
   activating change (3,600,000 and the real scripts) is its own small release
   later.
-* OD-02, and the testnet scripts and tip, will come from Rob.
+* OD-02 will come from Rob. (Testnet scripts and tip: no longer needed,
+  see section 11.)
 
 15. Prune lock (separate task after step 7, Rob, 18 December 2026)
 -----------------------------------------------------------------

@@ -489,21 +489,32 @@ public:
         // started, so items over 520 bytes were never valid on testnet (owner decision 2026-12-01).
         consensus.nLargeElementsEndHeight = consensus.nLargeElementsHeight;
         consensus.nSmsgRoomHeight = 100;
-        // Room names. TODO(Rob): activate about 1440 blocks above the testnet tip, with
-        // throwaway 2-of-3 test scripts for budget and admin.
-        m_room_names = RoomNameParams(roomnames::NOT_ACTIVE, CScript(), CScript(), 525600, 43200, 43200);
+        // Room names from the room height, with short leases so the whole lifecycle can be
+        // rehearsed in a day (lease 1,440, renewal window 120, grace 120). Testnet is restarted
+        // from genesis, so there is no history to protect. Testnet-only test keys, public by
+        // design (anyone can act as budget or admin here): private key =
+        // SHA256("omega testnet room names <label>").
+        {
+            const CPubKey budget_key(ParseHex("02b1076a8ed00f792ae2433a193383ba5346568550bf1b1349886692cc97136db7")); // budget
+            std::vector<CPubKey> admin_keys{
+                CPubKey(ParseHex("02f93ec645fa1d8999e40d0b56e364475ae18aae59e7d70887e658665e62fb94b0")), // admin 1
+                CPubKey(ParseHex("034f92b884ca090ba41b4c8a9f4d3b6eb669b4af956d114601abe817edc19ef644")), // admin 2
+                CPubKey(ParseHex("02a8abd6a64dd85e6675907e1bb309d44200f37219946fd219051653d472223c35")), // admin 3
+            };
+            const CScript budget = GetScriptForDestination(PKHash(budget_key));
+            const CScript admin = GetScriptForDestination(ScriptHash(GetScriptForMultisig(2, admin_keys)));
+            m_room_names = RoomNameParams(consensus.nSmsgRoomHeight, budget, admin, 1440, 120, 120);
+        }
         m_smsg_room_index_floor = consensus.nSmsgRoomHeight;
         consensus.nConfidentialSmsgHeight = 100;
         consensus.nHPMasternodeHeight = 100;
         consensus.nPhantomPurgeHeight = 0; // phantom exclusion list is mainnet-only; disabled here
-        // Liveness ban from nMNLivenessLookbackHeight: lookback about two days, a daily check
-        // (1,440), grace four days (5,760; 720 after a purge). Below it the first release's
-        // values from nSuperblockCycle (12 / 6 / 24 / 3), so that old blocks stay valid on
-        // reindex.
-        // TODO(Rob): set nMNLivenessLookbackHeight to testnet tip + 1,440. Until then the old
-        // rule applies at every height.
+        // Liveness ban: lookback about two days, a daily check (1,440), grace four days (5,760;
+        // 720 after a purge), from genesis: testnet is restarted from genesis, so there is no
+        // history to protect. Should a permanent testnet ever run, change this only from a
+        // height above its tip.
         consensus.nMNLivenessLookback = 2880;
-        consensus.nMNLivenessLookbackHeight = std::numeric_limits<int>::max();
+        consensus.nMNLivenessLookbackHeight = 0;
         consensus.nPhantomForkEnforcementHeight = 0; // disabled (no purge on this network)
         consensus.nForkEnforcementHeight = 90;
         consensus.MinBIP9WarningHeight = 0;

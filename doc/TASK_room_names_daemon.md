@@ -161,7 +161,7 @@ separate task after step 7, in this order.
 | `descriptor_tests/descriptor_test` | Same cause: Dash private key format in the test vectors. |
 | `block_reward_reallocation_tests` | Expects Dash block rewards; needs Omega's real rewards. |
 | `denialofservice_tests/DoS_mapOrphans` | Assumes transactions of about 200 bytes when testing orphan eviction by size. |
-| `rpc_tests/rpc_rawsign` | Dash mainnet P2SH address (`7…`, prefix 16) in the test; Omega mainnet uses 15. Fails when run on its own (`--run_test=rpc_tests`) but passes in the full run: order-dependent, cause not yet investigated. Found in step 7; no test, setup or prefix change since `dcbd2dd`. |
+| `rpc_tests/rpc_rawsign` | Dash mainnet P2SH address (`7…`, prefix 16) in the test; Omega mainnet uses 15. Seemed to pass in the full run: it never ran there (see "Baseline reconciliation" below). |
 | `checkdatasig_tests/checkdatasig_test` | `da61ce0` skipped `CheckPubKeyEncoding` for an empty signature (mempool only: STRICTENC is not a block flag). **Fixed** in a separate commit, with a Schnorr regression test. |
 
 Functional: `feature_dip0020_activation.py` expects DIP0020 opcodes to be
@@ -283,6 +283,76 @@ fee values), and `test/lint/check-rpc-mappings.py` (does not parse
 `src/smsg/rpcsmessage.cpp`, so every `smsg*` conversion entry fails with
 `KeyError`).
 
+
+Baseline reconciliation (Rob's item 0, 18 December 2026, HEAD `bae161c5f`)
+-----------------------------------------------------------------------------
+
+My earlier "full unit suite" runs were one process
+(`test_dash --run_test='!bloom_tests'`, later unfiltered) and I counted only
+error lines. The first abort (bloom's `assert(fValid)`, or descriptor's
+memory access violation once bloom was excluded) makes Boost abort every
+later case: the detailed report at HEAD shows 77 of 645 cases passed and 567
+aborted. Those runs covered only the 28 suites before `descriptor_tests`.
+Results that counted are per file (`make -k check`) or per named suite.
+
+Commands (out-of-tree build): `make -k check -j4` (each test file in its own
+process); functional:
+`BITCOIND=…/omegad BITCOINCLI=…/omega-cli test/functional/test_runner.py
+--jobs=4 --extended` from the build directory's symlinked runner (it has no
+`--configfile`; without `BITCOIND` it looks for `dashd`).
+
+Unit, `make -k check`: 19 of 113 files fail.
+
+| File | First cause |
+|------|-------------|
+| `bloom_tests` | Dash WIF (204): `assert(fValid)` |
+| `descriptor_tests` | Dash WIF (204) |
+| `key_tests`, `key_io_tests` | Dash key and address vectors |
+| `util_tests` (`message_verify`), `governance_validators_tests`, `rpc_tests` (`rpc_rawsign`) | Dash addresses |
+| `subsidy_tests`, `wallet_tests`, `block_reward_reallocation_tests` | Dash amounts (BRR: see item 7) |
+| `evo_deterministicmns_tests` | `SelectUTXOs` assert: Omega coinbases too small for the amounts |
+| `miner_tests`, `validation_block_tests` | coinbase pays the 580,000 premine at height 2 (`bad-cb-amount`); not yet traced |
+| `pow_tests` | Dash difficulty vectors, then `GetAncestor` assert (`pindexWalk->pprev`) |
+| `evo_utils_tests` | mainnet quorum types differ |
+| `coinjoin_tests` | CoinJoin reported disabled |
+| `init_tests` | wallet dir returned with a trailing `/` |
+| `validation_chainstate_tests` | segfault: `FlushBlockFile` reads `m_blockfile_info[m_last_blockfile]` on a chainstate with no block index loaded (vector most likely empty); test-only path, a live node loads the index first. Code from b7c11b02e |
+| `killswitch_tests.cpp` | harness: six suites in one file, the make rule builds no valid filter, so none run |
+
+`make check` writes `*.cpp.log` next to the sources in an out-of-tree
+build (113 files, gitignored; moved out).
+
+Per file with each file's suites joined into one filter (so
+`killswitch_tests.cpp` runs), after items 3, 4 and 6: 16 of 113 fail; bloom,
+descriptor and rpc now pass. Newly visible: `killswitch_tests/
+rpc_every_method_classified` fails because seven RPCs are in none of the kill
+table, `NeverDisableRPC` or `ReviewedNotKillableRPC`: `smsgadminname`,
+`smsglistnames`, `smsgnameinfo`, `smsgregistername`, `smsgupdatename`
+(room names, 00e73e89c, this task) and `smsgbucketindex`,
+`smsgbucketmessages` (9501efd07). Classification awaits Rob. `miner_tests`
+takes about 30 minutes before failing (118 checks), as at HEAD.
+
+`rpc_rawsign` (corrects the entry above): it never passed in a full run; it
+never ran there (aborted with everything after `descriptor_tests`). It fails
+whenever it runs (Dash prefixes 16 and 204; no Omega network accepts them).
+
+Functional, `--extended`: 153 passed, 36 failed, 3 skipped (`interface_zmq`,
+`interface_zmq_dash`, `wallet_upgradewallet`).
+
+| Test | First cause |
+|------|-------------|
+| `feature_addressindex`, `feature_csv_activation`, `interface_rest`, `mempool_accept`, `mempool_reorg`, `mempool_resurrect`, `mempool_spend_coinbase`, `rpc_txoutproof`, `rpc_rawtransaction`, `rpc_fundrawtransaction`, `rpc_fundrawtransaction_hd`, `wallet_backup`, `wallet_balance`, `wallet_basic`, `wallet_labels`, `wallet_txn_clone` (2 variants), `wallet_txn_doublespend` (2 variants), `rpc_psbt` | Dash rewards (500 per block; Omega 580,000 premine, then 10) |
+| `feature_block` | line 818: BIP30 duplicate copies block 1's coinbase (the premine); see item 1 |
+| `feature_bip68_sequence`, `feature_nulldummy`, `feature_dip0020_activation` | rules enforced from height 1 (3c32e99); see item 2 |
+| `feature_dip3_deterministicmns` | `bad-cb-payee`: framework `get_masternode_payment` is Dash's formula; Omega pays 80% to height 33,000; see item 1 |
+| `feature_dbcrash` | **after a simulated crash the node cannot restart: "Unable to replay blocks. You will need to rebuild the database using -reindex-chainstate"**. Not yet investigated |
+| `feature_config_args` | fails alone too: restart with `-conf` cannot bind its P2P port ("probably already running"); not yet investigated |
+| `feature_utxo_set_hash`, `rpc_dumptxoutset`, `rpc_getblockstats` | Dash hashes or saved Dash chain data |
+| `feature_fee_estimation` | `too-long-mempool-chain` (25 ancestors); not yet investigated |
+| `rpc_help` | RPC categories differ |
+| `wallet_multiwallet` (2 variants) | expected error text `boost::filesystem::create_directory:`, got `create_directories: File exists` |
+| `tool_wallet` | hard-codes `src/dash-wallet` (Omega: `omega-wallet`) |
+| `p2p_addrv2_relay` | passes alone: intermittent under `--jobs=4` |
 
 10. Decisions (Rob, review of steps 2 and 3, 17 December 2026)
 -------------------------------------------------------------

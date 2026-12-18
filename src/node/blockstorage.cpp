@@ -183,6 +183,15 @@ void BlockManager::FlushUndoFile(int block_file, bool finalize)
 void BlockManager::FlushBlockFile(bool fFinalize, bool finalize_undo)
 {
     LOCK(m_cs_last_blockfile);
+
+    if (m_blockfile_info.empty()) {
+        // No block files loaded yet: chainstate init can reach FlushStateToDisk (through
+        // ResizeCoinsCaches) before LoadBlockIndexDB fills m_blockfile_info. Nothing to
+        // flush. As in Bitcoin Core's BlockManager::FlushBlockFile.
+        return;
+    }
+    assert(m_last_blockfile >= 0 && static_cast<size_t>(m_last_blockfile) < m_blockfile_info.size());
+
     FlatFilePos block_pos_old(m_last_blockfile, m_blockfile_info[m_last_blockfile].nSize);
     if (!BlockFileSeq().Flush(block_pos_old, fFinalize)) {
         AbortNode("Flushing block file to disk failed. This is likely the result of an I/O error.");

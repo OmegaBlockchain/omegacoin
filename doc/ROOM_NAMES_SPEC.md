@@ -173,6 +173,7 @@ in every state.
 | RN-21 | **Owner coin**: every R, U and A transaction built by our tools leaves one small output (default 0.001 OMEGA) at P2PKH(owner). The next update spends it. Tools must keep owner coins out of normal coin selection. omegad does this for every output to an address labelled `roomowner:<name>`: automatic coin selection and CoinJoin skip it, `listunspent` still shows it, and a coin selected explicitly can be spent; SMSG never scans with such a key. |
 | RN-22 | **Member key** (private mode only): a random secp256k1 key made by the owner's app for each epoch. It is never on-chain. Members import it to read private-mode messages, which are sent to its address. |
 | RN-23 | Today's private-room invite hands out the room private key (TASK_mobileapp.md §4.3, §4.6), so every member holds the owner key. That must stop before names are sold: invites carry the member key only. |
+| RN-24 | **The name index is the only source** of a name's owner key, flags and retention: `smsgnameinfo` / `smsglistnames`. The room transaction never changes, so `pubkey`, `room_address`, `flags` and `retention_days` from `smsglistrooms` / `smsggetroominfo` still show the **first** owner's key and settings after an update or a transfer. Using them would let a former owner moderate, hide a sold room as private, or send messages only the former owner can read. |
 
 
 8. Private mode and member removal
@@ -328,6 +329,7 @@ The LDNOOBW part is CC BY 4.0: keep the attribution in a NOTICE file.
 | GW-03 | API: name lookup, availability check (tip plus mempool), directory with paging. |
 | GW-04 | IWF and proscribed lists are applied on the gateway only (§10.3). |
 | GW-05 | Upgrade before `nRoomNamesHeight`. |
+| GW-06 | For a room that owns its name, serve owner key, flags and retention from the name index (RN-24), and filter the directory by those flags. |
 
 
 13. App requirements
@@ -340,7 +342,8 @@ The LDNOOBW part is CC BY 4.0: keep the attribution in a NOTICE file.
 | AP-03 | Private mode per §8: member keys, one-tap remove (rekey), key requests answered automatically. |
 | AP-04 | Invites carry the member key only, never the owner key (RN-23). |
 | AP-05 | Moderation commands are signed by the owner key and verified against the index owner. |
-| AP-06 | Buying a name: the buyer's app makes the new owner key and sends only the public key; it verifies the transfer on-chain before releasing escrow. With omegad, the receiving wallet creates the key as `getnewaddress "roomowner:<name>"` and sends the `pubkey` from `getaddressinfo`, so the label exists before the owner coin arrives and the coin stays out of coin selection (RN-21); no `setlabel` afterwards. |
+| AP-06 | Buying a name: §15. The buyer's app makes the new owner key and sends only the public key. With omegad, the receiving wallet creates the key as `getnewaddress "roomowner:<name>"` and sends the `pubkey` from `getaddressinfo`, so the label exists before the owner coin arrives and the coin stays out of coin selection (RN-21); no `setlabel` afterwards. |
+| AP-07 | Owner key, flags and retention come from the name index (RN-24), also for verifying moderation commands (AP-05). |
 
 
 14. Open decisions
@@ -352,3 +355,127 @@ The LDNOOBW part is CC BY 4.0: keep the attribution in a NOTICE file.
 | OD-02 | Budget and admin multisig scripts | Rob |
 | OD-03 | ~~Sales channel~~ **Decided:** the app marketplace (`omega.marketplace`), 100 listings at a time, cheapest first (TASK_room_service.md §2) | Rob |
 | OD-04 | Dispute terms wording (legal check) | Rob |
+
+
+15. Selling a name
+------------------
+
+A name is sold in **one transaction that pays the seller and transfers the name**.
+Both happen or neither does, so there is no escrow, arbiter, refund or timeout. The
+buyer signs first. The seller signs last and broadcasts at once, so nobody ever
+holds a signed offer.
+
+### 15.1 What the buyer gets
+
+The confirmed transaction alone makes the buyer the owner. **No key or other secret
+is sent afterwards.**
+
+| The buyer can | Because |
+|---------------|---------|
+| Renew, change settings, transfer | The index names the buyer's own key as owner, and the transaction leaves an owner coin for it |
+| Moderate | Moderation commands are signed with the owner key and checked against the name index (AP-05, RN-24) |
+| Read and post | The topic key of an open room is derived from the public topic |
+| Make the room private | The owner makes the member keys (§8) |
+
+The seller's old key has no power left, provided that clients follow RN-24. The room
+keeps its txid, topic and history, and the lease keeps its expiry.
+
+### 15.2 Transaction
+
+Type 8, version 3, `nLockTime` 0, every input sequence 0xffffffff, all signatures
+`SIGHASH_ALL`.
+
+| | Content |
+|---|---------|
+| Input 0 | The owner coin: an unspent output to P2PKH(current owner key) |
+| Inputs 1… | The buyer's coins, as listed in `name_buy`, in that order |
+| Output 0 | `OP_RETURN` with the name as currently displayed, 0 OMEGA |
+| Output 1 | The price, to an address of the seller |
+| Output 2 | 0.001 OMEGA to P2PKH(buyer's new owner key): the new owner coin |
+| Output 3 | Change to the buyer's change address. Left out if it would be dust |
+| Payload | version 1, the buyer's flags, the buyer's new owner key (33 bytes), the buyer's retention, max members 0 |
+
+### 15.3 Messages
+
+JSON, UTF-8. Amounts are strings with up to 8 decimals, except `price_omega` in the
+listing, a number with up to 2 decimals as in TASK_mobileapp §5.1. `txid` and public
+keys are hex. Unknown fields are ignored; a message with another `v` is not.
+
+**Listing**, on topic `omega.marketplace`, sent from `seller_address`:
+
+```json
+{"v": 1, "type": "listing", "kind": "room_name", "id": "<32 hex, chosen by the seller>",
+ "title": "Room name: london", "category": "digital", "price_omega": 125.5,
+ "name": "London", "normalised": "london", "expiry_height": 3912345,
+ "expiry": 1712000000, "seller_address": "<address>"}
+```
+
+`expiry_height` is the end of the lease the buyer takes over; `expiry` is the end of
+the listing (Unix time). A repeated listing keeps its `id` and sets `parent_msgid` to
+the first one. `parent_msgid` is the last 20 bytes (40 hex characters) of the 28-byte
+ID that `smsgsend` returns. The end of a listing is announced the same way:
+
+```json
+{"v": 1, "type": "listing_update", "id": "<listing id>", "status": "sold|withdrawn"}
+```
+
+Clients drop a listing or an update whose sender is not its `seller_address`, and an
+update from another address than the listing's.
+
+The rest are direct messages (`smsgsend`, free, at most 24 000 bytes), from a fresh
+address of the buyer to `seller_address` and back:
+
+| Step | Message |
+|------|---------|
+| 1. Buyer | `{"v": 1, "type": "name_buy", "listing_id": "...", "name": "london", "owner_pubkey": "02...", "coins": [{"txid": "...", "vout": 0}], "change_address": "...", "flags": 3, "retention_days": 31}` |
+| 2. Seller | `{"v": 1, "type": "name_offer", "offer_id": "<32 hex>", "listing_id": "...", "psbt": "<base64, unsigned>", "price": "125.5", "network_fee": "0.00000600", "expires": 1712000000}` |
+| 3. Buyer | `{"v": 1, "type": "name_signed", "offer_id": "...", "psbt": "<base64, buyer's inputs signed>"}` |
+| 4. Seller | `{"v": 1, "type": "name_result", "offer_id": "...", "txid": "..."}` |
+| Refusal | `{"v": 1, "type": "name_refused", "listing_id": "...", "offer_id": "...", "reason": "sold\|expired\|coins\|price\|size\|invalid\|unavailable"}` (`offer_id` from step 3 on) |
+
+* `flags` defaults to 3 (open and moderated), `retention_days` to 31.
+* 1 to 10 coins. They are P2PKH, confirmed, and cover the price, the owner coin and the network fee.
+* A PSBT holds the previous transaction of each signed input. If step 3 would not fit
+  in one message, the buyer first joins the coins into one.
+* An offer lapses after 30 minutes and reserves nothing: the first valid
+  `name_signed` wins. If a name is sold in the meantime, nothing is spent.
+
+### 15.4 What the buyer's app must check before signing
+
+**These checks are what protects the buyer's money.** Anyone can publish a listing, and
+a stolen message key can send an offer. A transaction whose input 0 is not the real
+owner coin is still a valid transaction: it pays the seller and transfers nothing. The
+app refuses to sign unless all of these hold, on a node that is in sync:
+
+1. `smsgnameinfo` says the name is `owned`, with the listed `expiry_height` or a later one.
+2. Input 0 is unspent and its `scriptPubKey` is P2PKH of the `owner_pubkey` in that answer.
+3. The other inputs are exactly the coins from `name_buy`.
+4. The outputs are exactly those of §15.2: output 0 is this name, output 1 is at most the
+   listed price, output 2 pays the new owner key, output 3 pays the change address.
+5. The payload holds the new owner key and the flags and retention asked for.
+6. Inputs minus outputs equal `network_fee`, which is at most 0.001 OMEGA.
+
+The app signs only its own inputs, never pays for a name in any other way (whatever a
+message says), and shows the name as bought only when `smsgnameinfo` names the new key
+as owner.
+
+### 15.5 What the seller must check before signing
+
+1. The offer is its own, has not lapsed, and the listing is still live.
+2. The unsigned transaction is byte for byte the one it offered.
+3. Every input of the buyer is signed with `SIGHASH_ALL`, unspent in the chain and the
+   mempool, and has the amount the offer was built with. Price, owner coin, change and
+   network fee are checked against the listing and these amounts again.
+4. The name is still `owned` by its key, input 0 is still unspent, and no other
+   transaction for the name is in the mempool.
+
+Then it signs, runs `testmempoolaccept` and broadcasts in one step. **It never sends
+anyone something it has signed.** The name counts as sold after 6 confirmations. If the
+buyer spends the coins elsewhere first, the transfer fails with the payment.
+
+### 15.6 What remains
+
+An admin override (§5), or the lease and its grace ending, between the checks and the
+block would make the transaction a payment without a transfer. The seller does not sell
+a name with fewer than 1,440 blocks left on its lease (fewer on test networks, whose
+leases are short), and refunds the price by hand if an override ever hits that gap.

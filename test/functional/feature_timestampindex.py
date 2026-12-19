@@ -54,6 +54,12 @@ class TimestampIndexTest(BitcoinTestFramework):
         hashes = self.nodes[1].getblockhashes(high, low)
         assert_equal(len(hashes), 5)
         assert_equal(sorted(blockhashes), sorted(hashes))
+
+        self.log.info("Checking that a disconnected block leaves the index...")
+        self.nodes[1].invalidateblock(blockhashes[4])
+        assert_equal(sorted(blockhashes[:4]), sorted(self.nodes[1].getblockhashes(high, low)))
+        self.nodes[1].reconsiderblock(blockhashes[4])
+        assert_equal(sorted(blockhashes), sorted(self.nodes[1].getblockhashes(high, low)))
         self.log.info("Passed")
 
 

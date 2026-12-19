@@ -59,12 +59,17 @@ bool CEvoDB::CommitRootTransaction()
     return ret;
 }
 
+bool CEvoDB::ReadBestBlock(uint256& hash)
+{
+    return Read(EVODB_BEST_BLOCK, hash);
+}
+
 bool CEvoDB::VerifyBestBlock(const uint256& hash)
 {
     // Make sure evodb is consistent.
     // If we already have best block hash saved, the previous block should match it.
     uint256 hashBestBlock;
-    if (!Read(EVODB_BEST_BLOCK, hashBestBlock)) {
+    if (!ReadBestBlock(hashBestBlock)) {
         return false;
     }
     return hashBestBlock == hash;

@@ -103,6 +103,7 @@ public:
 
     bool IsEmpty() { return db.IsEmpty(); }
 
+    bool ReadBestBlock(uint256& hash);
     bool VerifyBestBlock(const uint256& hash);
     void WriteBestBlock(const uint256& hash);
 

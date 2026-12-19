@@ -817,6 +817,9 @@ private:
 
 
     bool RollforwardBlock(const CBlockIndex* pindex, CCoinsViewCache& inputs, const CChainParams& params) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+    bool RollbackCoins(const CBlockIndex* pindex, CCoinsViewCache& view, const CChainParams& params) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+    bool RollbackEvoDb(const CBlockIndex* pindex, const CChainParams& params) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+    bool ReplayBlocksInternal(const CChainParams& params) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
 
     //! Mark a block as conflicting
     bool MarkConflictingBlock(CValidationState& state, const CChainParams& chainparams, CBlockIndex* pindex) EXCLUSIVE_LOCKS_REQUIRED(cs_main);

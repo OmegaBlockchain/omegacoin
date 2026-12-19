@@ -4501,7 +4501,7 @@ bool CChainState::RollforwardBlock(const CBlockIndex* pindex, CCoinsViewCache& i
     CValidationState state;
     // Use the scheme ConnectBlock used for this block instead of whatever replay inherited
     ScopedBLSLegacyScheme bls_scheme_guard{!llmq::utils::IsV19Active(pindex->pprev)};
-    if (!ProcessSpecialTxsInBlock(block, pindex, *m_quorum_block_processor, state, inputs, false /*fJustCheck*/, false /*fScriptChecks*/)) {
+    if (!ProcessSpecialTxsInBlock(block, pindex, *m_quorum_block_processor, state, inputs, false /*fJustCheck*/, true /*fCheckCbTxMerkleRoots*/)) {
         return error("RollforwardBlock(DASH): ProcessSpecialTxsInBlock for block %s failed with %s",
             pindex->GetBlockHash().ToString(), FormatStateMessage(state));
     }
@@ -4519,65 +4519,166 @@ bool CChainState::RollforwardBlock(const CBlockIndex* pindex, CCoinsViewCache& i
     return true;
 }
 
+/** Undo the effects of a block on the coins only, ignoring that it may never have been (fully) applied. */
+bool CChainState::RollbackCoins(const CBlockIndex* pindex, CCoinsViewCache& view, const CChainParams& params)
+{
+    CBlock block;
+    if (!ReadBlockFromDisk(block, pindex, params.GetConsensus())) {
+        return error("RollbackCoins(): ReadBlockFromDisk failed at %d, hash=%s", pindex->nHeight, pindex->GetBlockHash().ToString());
+    }
+    CBlockUndo block_undo;
+    if (!UndoReadFromDisk(block_undo, pindex)) {
+        return error("RollbackCoins(): failure reading undo data at %d, hash=%s", pindex->nHeight, pindex->GetBlockHash().ToString());
+    }
+    if (block_undo.vtxundo.size() + 1 != block.vtx.size()) {
+        return error("RollbackCoins(): block and undo data inconsistent at %d, hash=%s", pindex->nHeight, pindex->GetBlockHash().ToString());
+    }
+
+    // Same order as DisconnectBlock. Deleting a missing coin or overwriting an existing one is expected here:
+    // both are idempotent, so the result is the state before this block for every coin the block touches.
+    for (size_t i = block.vtx.size(); i-- > 0;) {
+        const CTransaction& tx = *block.vtx[i];
+        for (size_t o = 0; o < tx.vout.size(); ++o) {
+            if (!tx.vout[o].scriptPubKey.IsUnspendable()) {
+                view.SpendCoin(COutPoint(tx.GetHash(), o));
+            }
+        }
+        if (i == 0) break; // the coinbase has no inputs to restore
+        CTxUndo& tx_undo = block_undo.vtxundo[i - 1];
+        if (tx_undo.vprevout.size() != tx.vin.size()) {
+            return error("RollbackCoins(): transaction and undo data inconsistent at %d, hash=%s", pindex->nHeight, pindex->GetBlockHash().ToString());
+        }
+        for (size_t j = tx.vin.size(); j-- > 0;) {
+            if (ApplyTxInUndo(std::move(tx_undo.vprevout[j]), view, tx.vin[j].prevout) == DISCONNECT_FAILED) {
+                return error("RollbackCoins(): failed to restore an input at %d, hash=%s", pindex->nHeight, pindex->GetBlockHash().ToString());
+            }
+        }
+    }
+    return true;
+}
+
+/** Undo the effects of a block on evodb only. The block must be evodb's best block. */
+bool CChainState::RollbackEvoDb(const CBlockIndex* pindex, const CChainParams& params)
+{
+    assert(m_quorum_block_processor);
+
+    CBlock block;
+    if (!ReadBlockFromDisk(block, pindex, params.GetConsensus())) {
+        return error("RollbackEvoDb(): ReadBlockFromDisk failed at %d, hash=%s", pindex->nHeight, pindex->GetBlockHash().ToString());
+    }
+    ScopedBLSLegacyScheme bls_scheme_guard{!llmq::utils::IsV19Active(pindex->pprev)};
+    if (!UndoSpecialTxsInBlock(block, pindex, *m_quorum_block_processor)) {
+        return error("RollbackEvoDb(): UndoSpecialTxsInBlock failed at %d, hash=%s", pindex->nHeight, pindex->GetBlockHash().ToString());
+    }
+    m_evoDb->WriteBestBlock(pindex->pprev->GetBlockHash());
+    return true;
+}
+
 bool CChainState::ReplayBlocks(const CChainParams& params)
 {
     LOCK(cs_main);
 
+    try {
+        return ReplayBlocksInternal(params);
+    } catch (const std::exception& e) {
+        // Nothing half-done may be used: the caller stops and asks for a reindex.
+        return error("ReplayBlocks(): %s", e.what());
+    }
+}
+
+/**
+ * A flush writes the coins in batches and then evodb in one batch, so a crash can leave the coins half-written,
+ * and evodb at another block than the coins. Recovery is always the same: take both back to the last block that
+ * the old coins, the new coins and evodb have in common, then roll both forward to the new coins' block.
+ *
+ * Going back first matters even without a reorg: rolling forward reads the coins (a masternode registration
+ * checks its collateral), and a half-written database may already lack a coin that a later block spends.
+ *
+ * Neither the coins nor evodb's masternode and quorum records are written unless all of it succeeds. (Quorum
+ * snapshots may be, as they are derived from a block and stored under its hash.) The address, spent and timestamp
+ * indexes are not touched: they are written when a block is connected or disconnected, before the flush.
+ */
+bool CChainState::ReplayBlocksInternal(const CChainParams& params)
+{
+    AssertLockHeld(cs_main);
+
     CCoinsView& db = this->CoinsDB();
     CCoinsViewCache cache(&db);
 
-    std::vector<uint256> hashHeads = db.GetHeadBlocks();
-    if (hashHeads.empty()) return true; // We're already in a consistent state.
-    if (hashHeads.size() != 2) return error("ReplayBlocks(): unknown inconsistent state");
+    const auto find_block = [this](const uint256& hash) EXCLUSIVE_LOCKS_REQUIRED(cs_main) -> CBlockIndex* {
+        const auto it = m_blockman.m_block_index.find(hash);
+        return it == m_blockman.m_block_index.end() ? nullptr : it->second;
+    };
 
-    uiInterface.ShowProgress(_("Replaying blocks...").translated, 0, false);
-    LogPrintf("Replaying blocks\n");
+    CBlockIndex* pindexOld = nullptr; // Old tip during the interrupted flush.
+    CBlockIndex* pindexNew = nullptr; // New tip during the interrupted flush.
 
-    const CBlockIndex* pindexOld = nullptr;  // Old tip during the interrupted flush.
-    const CBlockIndex* pindexNew;            // New tip during the interrupted flush.
-    const CBlockIndex* pindexFork = nullptr; // Latest block common to both the old and the new tip.
-
-    if (m_blockman.m_block_index.count(hashHeads[0]) == 0) {
-        return error("ReplayBlocks(): reorganization to unknown block requested");
-    }
-    pindexNew = m_blockman.m_block_index[hashHeads[0]];
-
-    if (!hashHeads[1].IsNull()) { // The old tip is allowed to be 0, indicating it's the first flush.
-        if (m_blockman.m_block_index.count(hashHeads[1]) == 0) {
+    const std::vector<uint256> hashHeads = db.GetHeadBlocks();
+    const bool coins_consistent = hashHeads.empty();
+    if (coins_consistent) {
+        const uint256 hash_coins = db.GetBestBlock();
+        if (hash_coins.IsNull()) return true; // No coins yet.
+        pindexOld = pindexNew = find_block(hash_coins);
+        if (pindexNew == nullptr) return true; // LoadChainTip() reports this.
+    } else {
+        if (hashHeads.size() != 2) return error("ReplayBlocks(): unknown inconsistent state");
+        pindexNew = find_block(hashHeads[0]);
+        if (pindexNew == nullptr) {
+            return error("ReplayBlocks(): reorganization to unknown block requested");
+        }
+        // The old tip is allowed to be 0, indicating it's the first flush.
+        pindexOld = hashHeads[1].IsNull() ? pindexNew->GetAncestor(0) : find_block(hashHeads[1]);
+        if (pindexOld == nullptr) {
             return error("ReplayBlocks(): reorganization from unknown block requested");
         }
-        pindexOld = m_blockman.m_block_index[hashHeads[1]];
-        pindexFork = LastCommonAncestor(pindexOld, pindexNew);
-        assert(pindexFork != nullptr);
     }
+
+    CBlockIndex* pindexEvo = pindexOld; // The block evodb is at.
+    uint256 hash_evo;
+    if (m_evoDb->ReadBestBlock(hash_evo)) {
+        pindexEvo = find_block(hash_evo);
+        if (pindexEvo == nullptr) {
+            return error("ReplayBlocks(): evodb is at unknown block %s", hash_evo.ToString());
+        }
+    } else if (coins_consistent) {
+        // Not a crash: evodb still has an older format, which is migrated after this, or is empty.
+        return true;
+    } else if (pindexOld->nHeight >= params.GetConsensus().DIP0003Height) {
+        return error("ReplayBlocks(): evodb has no best block, coins are at %d, hash=%s", pindexOld->nHeight, pindexOld->GetBlockHash().ToString());
+    }
+
+    if (coins_consistent && pindexEvo == pindexNew) return true; // We're already in a consistent state.
+
+    // The last block common to the old and the new coins, and the last block common to these and evodb.
+    const CBlockIndex* const pindexCoinsFork = LastCommonAncestor(pindexOld, pindexNew);
+    const CBlockIndex* const pindexFork = pindexCoinsFork ? LastCommonAncestor(pindexCoinsFork, pindexEvo) : nullptr;
+    if (pindexFork == nullptr) return error("ReplayBlocks(): no common block");
+
+    uiInterface.ShowProgress(_("Replaying blocks...").translated, 0, false);
+    LogPrintf("Replaying blocks: coins %s from %d to %d, evodb at %d, common block %s (%d)\n",
+              coins_consistent ? "consistent," : "half-written,", pindexOld->nHeight, pindexNew->nHeight,
+              pindexEvo->nHeight, pindexFork->GetBlockHash().ToString(), pindexFork->nHeight);
 
     auto dbTx = m_evoDb->BeginTransaction();
 
-    // Rollback along the old branch.
-    while (pindexOld != pindexFork) {
-        // TODO: RollforwardBlock should update not only coins but also evodb and additional indexes.
-        // Disable recovery from a crash during a fork until this is implemented.
-        return error("ReplayBlocks(): recovery from a db crash during a fork is not supported yet");
-        if (pindexOld->nHeight > 0) { // Never disconnect the genesis block.
-            CBlock block;
-            if (!ReadBlockFromDisk(block, pindexOld, params.GetConsensus())) {
-                return error("RollbackBlock(): ReadBlockFromDisk() failed at %d, hash=%s", pindexOld->nHeight, pindexOld->GetBlockHash().ToString());
-            }
-            LogPrintf("Rolling back %s (%i)\n", pindexOld->GetBlockHash().ToString(), pindexOld->nHeight);
-            DisconnectResult res = DisconnectBlock(block, pindexOld, cache);
-            if (res == DISCONNECT_FAILED) {
-                return error("RollbackBlock(): DisconnectBlock failed at %d, hash=%s", pindexOld->nHeight, pindexOld->GetBlockHash().ToString());
-            }
-            // If DISCONNECT_UNCLEAN is returned, it means a non-existing UTXO was deleted, or an existing UTXO was
-            // overwritten. It corresponds to cases where the block-to-be-disconnect never had all its operations
-            // applied to the UTXO set. However, as both writing a UTXO and deleting a UTXO are idempotent operations,
-            // the result is still a version of the UTXO set with the effects of that block undone.
-        }
-        pindexOld = pindexOld->pprev;
+    // Coins: the old branch first, then the new branch and whatever is below both.
+    for (const CBlockIndex* pindex = pindexOld; pindex != pindexCoinsFork; pindex = pindex->pprev) {
+        LogPrintf("Rolling back coins %s (%i)\n", pindex->GetBlockHash().ToString(), pindex->nHeight);
+        if (!RollbackCoins(pindex, cache, params)) return false;
+    }
+    for (const CBlockIndex* pindex = pindexNew; pindex != pindexFork; pindex = pindex->pprev) {
+        LogPrintf("Rolling back coins %s (%i)\n", pindex->GetBlockHash().ToString(), pindex->nHeight);
+        if (!RollbackCoins(pindex, cache, params)) return false;
+    }
+    for (CBlockIndex* pindex = pindexEvo; pindex != pindexFork; pindex = pindex->pprev) {
+        LogPrintf("Rolling back evodb %s (%i)\n", pindex->GetBlockHash().ToString(), pindex->nHeight);
+        // Same chain view as in DisconnectTip().
+        m_chain.SetTip(pindex);
+        if (!RollbackEvoDb(pindex, params)) return false;
     }
 
     // Roll forward from the forking point to the new tip.
-    int nForkHeight = pindexFork ? pindexFork->nHeight : 0;
+    const int nForkHeight = pindexFork->nHeight;
     for (int nHeight = nForkHeight + 1; nHeight <= pindexNew->nHeight; ++nHeight) {
         const CBlockIndex* pindex = pindexNew->GetAncestor(nHeight);
         LogPrintf("Rolling forward %s (%i)\n", pindex->GetBlockHash().ToString(), nHeight);
@@ -4592,8 +4693,7 @@ bool CChainState::ReplayBlocks(const CChainParams& params)
 
     cache.SetBestBlock(pindexNew->GetBlockHash());
     m_evoDb->WriteBestBlock(pindexNew->GetBlockHash());
-    bool flushed = cache.Flush();
-    assert(flushed);
+    if (!cache.Flush()) return error("ReplayBlocks(): failed to write the coins");
     dbTx->Commit();
     uiInterface.ShowProgress("", 100, false);
     return true;

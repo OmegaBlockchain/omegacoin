@@ -21,10 +21,12 @@
 #include <evo/specialtx.h>
 #include <evo/providertx.h>
 #include <evo/deterministicmns.h>
+#include <evo/evodb.h>
 #include <llmq/utils.h>
 
 #include <boost/test/unit_test.hpp>
 
+#include <functional>
 #include <limits>
 
 using SimpleUTXOMap = std::map<COutPoint, std::pair<int, CAmount>>;
@@ -791,7 +793,122 @@ void FuncVerifyDB(TestChainSetup& setup)
     BOOST_ASSERT(CVerifyDB().VerifyDB(Params(), &::ChainstateActive().CoinsTip(), *(setup.m_node.evodb), 4, 2));
 }
 
+// Startup recovery when evodb is at another block than the coins (CChainState::ReplayBlocks).
+void FuncReplayEvoDb(TestChainSetup& setup)
+{
+    auto& evodb = *setup.m_node.evodb;
+    auto& chainstate = ::ChainstateActive();
+    auto utxos = BuildSimpleUtxoMap(setup.m_coinbase_txns);
+
+    const auto mine = [&](const std::vector<CMutableTransaction>& txns) {
+        auto block = std::make_shared<CBlock>(setup.CreateBlock(txns, setup.coinbaseKey));
+        BOOST_REQUIRE(Assert(setup.m_node.chainman)->ProcessNewBlock(Params(), block, true, nullptr));
+        BOOST_REQUIRE(block->GetHash() == ::ChainActive().Tip()->GetBlockHash());
+        deterministicMNManager->UpdatedBlockTip(::ChainActive().Tip());
+    };
+    const auto register_mn = [&](int port) {
+        CKey owner_key;
+        CBLSSecretKey operator_key;
+        mine({CreateProRegTx(*setup.m_node.mempool, utxos, port, GenerateRandomAddress(), setup.coinbaseKey, owner_key, operator_key)});
+    };
+    const auto commit = [&](const std::function<void()>& write) {
+        auto db_tx = evodb.BeginTransaction();
+        write();
+        db_tx->Commit();
+        BOOST_REQUIRE(evodb.CommitRootTransaction());
+    };
+    // A restart: nothing cached, and no active chain yet.
+    const auto replay = [&] {
+        deterministicMNManager.reset(new CDeterministicMNManager(evodb, *setup.m_node.connman));
+        LOCK(cs_main);
+        chainstate.m_chain.SetTip(nullptr);
+        const bool ret = chainstate.ReplayBlocks(Params());
+        if (ret) {
+            BOOST_REQUIRE(evodb.CommitRootTransaction());
+        }
+        BOOST_REQUIRE(chainstate.LoadChainTip(Params()));
+        return ret;
+    };
+
+    mine({});
+    register_mn(1);
+    const CBlockIndex* const pindex_flushed = ::ChainActive().Tip();
+    register_mn(2);
+    mine({});
+    mine({});
+    const CBlockIndex* const tip = ::ChainActive().Tip();
+    chainstate.ForceFlushStateToDisk();
+    const auto expected = deterministicMNManager->GetListForBlock(tip);
+    BOOST_REQUIRE_EQUAL(expected.GetAllMNsCount(), 2);
+    const auto coins_at_tip = [&] { LOCK(cs_main); return chainstate.CoinsDB().GetBestBlock() == tip->GetBlockHash() && chainstate.CoinsDB().GetHeadBlocks().empty(); };
+    BOOST_REQUIRE(coins_at_tip());
+    BOOST_REQUIRE(evodb.VerifyBestBlock(tip->GetBlockHash()));
+
+    // In step: nothing to do.
+    BOOST_CHECK(replay());
+
+    // One flush behind: caught up, with the same masternode list.
+    commit([&] { evodb.WriteBestBlock(pindex_flushed->GetBlockHash()); });
+    BOOST_CHECK(replay());
+    BOOST_CHECK(evodb.VerifyBestBlock(tip->GetBlockHash()));
+    BOOST_CHECK(coins_at_tip());
+    BOOST_CHECK(deterministicMNManager->GetListForBlock(tip).BuildDiff(expected).HasChanges() == false);
+
+    // No best block: evodb has an older format, which is only migrated later. Not an error.
+    commit([&] { evodb.Erase(EVODB_BEST_BLOCK); });
+    BOOST_CHECK(replay());
+    BOOST_CHECK(!evodb.VerifyBestBlock(tip->GetBlockHash()));
+
+    // A block this node does not have: refuse.
+    const uint256 unknown = InsecureRand256();
+    commit([&] { evodb.WriteBestBlock(unknown); });
+    BOOST_CHECK(!replay());
+    BOOST_CHECK(evodb.VerifyBestBlock(unknown));
+    BOOST_CHECK(coins_at_tip());
+
+    // A wrong masternode list in evodb: the merkle root in the next coinbase does not match. Refuse, write nothing.
+    const auto diff_key = std::make_pair(std::string("dmn_D4"), pindex_flushed->GetBlockHash());
+    CDeterministicMNListDiff diff;
+    BOOST_REQUIRE(evodb.Read(diff_key, diff));
+    BOOST_REQUIRE_EQUAL(diff.addedMNs.size(), 1);
+    CDeterministicMNListDiff wrong_diff = diff;
+    auto wrong_mn = std::make_shared<CDeterministicMN>(*diff.addedMNs[0]);
+    auto wrong_state = std::make_shared<CDeterministicMNState>(*wrong_mn->pdmnState);
+    wrong_state->addr = LookupNumeric("1.1.1.1", 999);
+    wrong_mn->pdmnState = wrong_state;
+    wrong_diff.addedMNs[0] = wrong_mn;
+    commit([&] {
+        evodb.Write(diff_key, wrong_diff);
+        evodb.WriteBestBlock(pindex_flushed->GetBlockHash());
+    });
+    BOOST_CHECK(!replay());
+    BOOST_CHECK(evodb.VerifyBestBlock(pindex_flushed->GetBlockHash()));
+    BOOST_CHECK(coins_at_tip());
+
+    // With the right list back, the same databases recover.
+    commit([&] { evodb.Write(diff_key, diff); });
+    BOOST_CHECK(replay());
+    BOOST_CHECK(evodb.VerifyBestBlock(tip->GetBlockHash()));
+    BOOST_CHECK(deterministicMNManager->GetListForBlock(tip).BuildDiff(expected).HasChanges() == false);
+
+    // The node goes on from there.
+    register_mn(3);
+    BOOST_CHECK_EQUAL(deterministicMNManager->GetListAtChainTip().GetAllMNsCount(), 3);
+}
+
 BOOST_AUTO_TEST_SUITE(evo_dip3_activation_tests)
+
+BOOST_AUTO_TEST_CASE(replay_evodb_legacy)
+{
+    TestChainDIP3Setup setup;
+    FuncReplayEvoDb(setup);
+}
+
+BOOST_AUTO_TEST_CASE(replay_evodb_basic)
+{
+    TestChainDIP3V19Setup setup;
+    FuncReplayEvoDb(setup);
+}
 
 // DIP3 can only be activated with legacy scheme (v19 is activated later)
 BOOST_AUTO_TEST_CASE(dip3_activation_legacy)

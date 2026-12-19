@@ -231,6 +231,14 @@ Masternode tests still failing with the setup change (investigated 18 Dec):
   node that switched, which bans the honest sender ("invalid recSig from
   other node"), and 4 of 4 signing fails. Historical on mainnet and testnet
   (V19 long active).
+* `feature_llmq_data_recovery` (intermittent: failed once in the full run at
+  1e0ba7d4f, then passed 8 of 8 alone there and 8 of 8 at 594e3ea8f): after
+  reindexing the masternodes the test waits for one quorum
+  (`quorum_hash_recover`) to recover its key shares, then expects a ChainLock
+  on the tip. Either of the two active quorums can be picked to sign it; in
+  the failed run it was the other one, for which three nodes still lacked
+  their shares, so no ChainLock formed. Test not changed. Not related to the
+  startup rewind, which never ran in this test.
 * HPMN collateral 10000 (b1abfd9a9, 25 March 2026, "fork prep"; confirmed
   by Rob): framework `HIGHPERFORMANCE_MASTERNODE_COLLATERAL` and
   `feature_llmq_hpmn.py` updated; `feature_dip3_v19` passes.
@@ -407,6 +415,12 @@ regression: `feature_llmq_is_cl_conflicts` failed once in the suite (the
 intermittent failure above) and then passed 5 of 5 alone.
 `feature_room_names_crash` failed in the suite only because the test was
 edited for this fix during the run; as committed it passes.
+
+Full runs at 1e0ba7d4f (after this fix; tree clean and unchanged throughout):
+functional `--extended` 25 fail, 164 pass, 3 skipped; per-file unit the same
+13 of 114 with the same failing checks. Against 594e3ea8f, `feature_dbcrash`,
+`feature_room_names_crash` and `feature_llmq_is_cl_conflicts` now pass and
+`feature_llmq_data_recovery` failed. No regression.
 
 Later item: after a failed start, shutdown hung 8 minutes at "Waiting for
 HTTP event thread to exit" while an RPC client (the test) held a connection

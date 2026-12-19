@@ -146,6 +146,13 @@ name: rooms can carry any bytes.
 
 - No reindex, no wallet upgrade and no configuration change is required.
   The room index rebuilds itself once at the first start (see above).
+- If the node was killed or lost power and then keeps stopping or aborting at
+  every start, run it once with `-reindex-chainstate`. This rebuilds the
+  chainstate from the blocks on disk and can take hours. A pruned node needs
+  a full `-reindex` instead, which downloads the chain again. The node does not
+  always suggest this itself: after some crashes the only message is an
+  assertion failure (`IsMiningPhase`) right after `Replaying blocks`. The
+  problem is not new in this release.
 - `-debug=bench` logs the name index's time per block that holds room
   transactions, and per flush.
 - For services that register many names, such as RoomService:

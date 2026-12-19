@@ -74,15 +74,15 @@ class RoomNamesCrashTest(BitcoinTestFramework):
         with n0.assert_debug_log(["smsgnameindex: applied block", "is not on the active chain; rebuilding from height 1"],
                                  unexpected_msgs=["smsgnameindex: ERROR", "fatal internal error"], timeout=30):
             self.start_node(0)
-        # The crash lost the node's chainstate past the clean restart (Omega's
-        # unclean-shutdown recovery also rewinds up to 20 more blocks).
+        # The crash lost the node's chainstate past the clean restart. Nothing rewinds
+        # further: the unclean-shutdown rewind of e60dc000c is removed.
         assert n0.getblockcount() < flushed_height + 1
         assert_equal(n0.smsgnameinfo("oslo")["state"], "free")
         # The name shows as free, but the node is not in sync: registering is refused.
         assert_raises_rpc_error(-9, "has no peers", n0.smsgregistername, "Oslo")
         n0.stderr.seek(0)
-        recovery_warning = n0.stderr.read().decode("utf-8").strip()
-        assert "did not shut down cleanly" in recovery_warning
+        startup_stderr = n0.stderr.read().decode("utf-8").strip()
+        assert "did not shut down cleanly" not in startup_stderr
 
         self.log.info("The blocks come back from the peer; each is applied once")
         self.connect_nodes(0, 1)
@@ -92,7 +92,7 @@ class RoomNamesCrashTest(BitcoinTestFramework):
         assert_raises_rpc_error(-8, "not free (owned)", n0.smsgregistername, "Oslo")
 
         self.log.info("A second clean restart resumes without a rebuild")
-        self.stop_node(0, expected_stderr=recovery_warning)
+        self.stop_node(0, expected_stderr=startup_stderr)
         with n0.assert_debug_log([], unexpected_msgs=["rebuilding"]):
             self.start_node(0)
         self.connect_nodes(0, 1)

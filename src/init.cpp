@@ -105,7 +105,6 @@
 
 #include <stdint.h>
 #include <stdio.h>
-#include <fstream>
 #include <memory>
 #include <set>
 #include <thread>
@@ -123,122 +122,6 @@
 #include <boost/signals2/signal.hpp>
 
 namespace {
-constexpr int AUTO_BLOCK_RECOVERY_DEPTH{20};
-constexpr char STARTUP_RECOVERY_MARKER_FILENAME[] = ".startup-incomplete";
-
-fs::path GetStartupRecoveryMarkerPath()
-{
-    return GetDataDir() / STARTUP_RECOVERY_MARKER_FILENAME;
-}
-
-bool StartupRecoveryMarkerExists()
-{
-    try {
-        return fs::exists(GetStartupRecoveryMarkerPath());
-    } catch (const std::exception& e) {
-        LogPrintf("%s: failed to inspect startup recovery marker: %s\n", __func__, e.what());
-        return false;
-    }
-}
-
-void WriteStartupRecoveryMarker()
-{
-    try {
-        std::ofstream marker_file(GetStartupRecoveryMarkerPath());
-        if (!marker_file.is_open()) {
-            LogPrintf("%s: failed to create startup recovery marker at %s\n", __func__, GetStartupRecoveryMarkerPath().string());
-            return;
-        }
-        marker_file << GetTime() << '\n';
-    } catch (const std::exception& e) {
-        LogPrintf("%s: failed to create startup recovery marker: %s\n", __func__, e.what());
-    }
-}
-
-void ClearStartupRecoveryMarker()
-{
-    try {
-        const fs::path marker_path = GetStartupRecoveryMarkerPath();
-        if (fs::exists(marker_path)) {
-            fs::remove(marker_path);
-        }
-    } catch (const std::exception& e) {
-        LogPrintf("%s: failed to clear startup recovery marker: %s\n", __func__, e.what());
-    }
-}
-
-bool IsAutomaticBlockRecoveryError(const bilingual_str& error)
-{
-    const std::string& message = error.original;
-    return message.find("Corrupted block database detected") != std::string::npos ||
-           message.find("Error initializing block database") != std::string::npos ||
-           message.find("Error loading block database") != std::string::npos ||
-           message.find("Error opening block database") != std::string::npos ||
-           message.find("Unable to replay blocks") != std::string::npos;
-}
-
-bool CanAutoRecoverBlockDatabase(const NodeContext& node)
-{
-    if (!node.mempool || !node.chainman) {
-        return false;
-    }
-
-    LOCK(cs_main);
-    const CChainState& chainstate = ::ChainstateActive();
-    return chainstate.m_chain.Tip() != nullptr && chainstate.m_chain.Height() > 0;
-}
-
-bool RewindBlockDatabase(NodeContext& node, const CChainParams& chainparams, int blocks, const std::string& reason, bilingual_str& warning)
-{
-    if (!node.mempool || !node.chainman) {
-        warning = Untranslated("Automatic block database recovery is unavailable because the chainstate is not initialized.");
-        return false;
-    }
-
-    CChainState& chainstate = ::ChainstateActive();
-    int start_height = 0;
-    int rewound = 0;
-    {
-        LOCK(cs_main);
-        if (chainstate.m_chain.Tip() == nullptr || chainstate.m_chain.Height() <= 0) {
-            warning = Untranslated("Automatic block database recovery skipped because there is no active tip to rewind.");
-            return false;
-        }
-        start_height = chainstate.m_chain.Height();
-    }
-
-    LogPrintf("%s: rewinding up to %d blocks from height %d due to %s\n", __func__, blocks, start_height, reason);
-    uiInterface.InitMessage(_("Recovering block database...").translated);
-
-    {
-        LOCK(cs_main);
-        LOCK(node.mempool->cs);
-        CValidationState state;
-        while (rewound < blocks && chainstate.m_chain.Tip() != nullptr && chainstate.m_chain.Height() > 0) {
-            if (!chainstate.DisconnectTip(state, chainparams, nullptr)) {
-                warning = Untranslated(strprintf(
-                    "Automatic block database recovery failed while disconnecting block %s at height %d (%s).",
-                    chainstate.m_chain.Tip()->GetBlockHash().ToString(),
-                    chainstate.m_chain.Height(),
-                    FormatStateMessage(state)));
-                return false;
-            }
-            ++rewound;
-        }
-    }
-
-    if (rewound == 0) {
-        warning = Untranslated("Automatic block database recovery did not rewind any blocks.");
-        return false;
-    }
-
-    warning = Untranslated(strprintf(
-        "Recovered from an unsafe or inconsistent shutdown by rewinding %d block(s) from height %d to %d. Synchronization will continue from the recovered tip.",
-        rewound, start_height, start_height - rewound));
-    LogPrintf("%s\n", warning.original);
-    return true;
-}
-
 bool StartTxIndexWithRecovery(const ArgsManager& args, size_t cache_size, bool f_reindex, bilingual_str& warning, bilingual_str& error)
 {
     if (!args.GetBoolArg("-txindex", DEFAULT_TXINDEX)) {
@@ -637,7 +520,6 @@ void PrepareShutdown(NodeContext& node)
     node.chain_clients.clear();
     UnregisterAllValidationInterfaces();
     GetMainSignals().UnregisterBackgroundSignalScheduler();
-    ClearStartupRecoveryMarker();
 }
 
 /**
@@ -2265,15 +2147,6 @@ bool AppInitMain(const CoreContext& context, NodeContext& node, interfaces::Bloc
 
     fReindex = args.GetBoolArg("-reindex", false);
     bool fReindexChainState = args.GetBoolArg("-reindex-chainstate", false);
-    bool recover_from_unclean_shutdown = StartupRecoveryMarkerExists();
-    bool attempted_block_database_recovery = false;
-
-    if (recover_from_unclean_shutdown) {
-        InitWarning(Untranslated(strprintf(
-            "Omega Core detected that the previous run did not shut down cleanly. The active chain will be rewound by up to %d blocks before synchronization resumes.",
-            AUTO_BLOCK_RECOVERY_DEPTH)));
-    }
-    WriteStartupRecoveryMarker();
 
     // cache size calculations
     int64_t nTotalCache = (args.GetArg("-dbcache", nDefaultDbCache) << 20);
@@ -2312,7 +2185,6 @@ bool AppInitMain(const CoreContext& context, NodeContext& node, interfaces::Bloc
 
     while (!fLoaded && !ShutdownRequested()) {
         const bool fReset = fReindex;
-        bool retry_load_with_recovery = false;
         auto is_coinsview_empty = [&](CChainState* chainstate) EXCLUSIVE_LOCKS_REQUIRED(::cs_main) {
             return fReset || fReindexChainState || chainstate->CoinsTip().GetBestBlock().IsNull();
         };
@@ -2496,20 +2368,6 @@ bool AppInitMain(const CoreContext& context, NodeContext& node, interfaces::Bloc
                     break;
                 }
 
-                if (recover_from_unclean_shutdown && !attempted_block_database_recovery && CanAutoRecoverBlockDatabase(node)) {
-                    bilingual_str recovery_warning;
-                    if (!RewindBlockDatabase(node, chainparams, AUTO_BLOCK_RECOVERY_DEPTH, "previous unsafe shutdown", recovery_warning)) {
-                        strLoadError = recovery_warning;
-                        failed_verification = true;
-                        break;
-                    }
-                    InitWarning(recovery_warning);
-                    attempted_block_database_recovery = true;
-                    recover_from_unclean_shutdown = false;
-                    retry_load_with_recovery = true;
-                    break;
-                }
-
                 for (CChainState* chainstate : chainman.GetAll()) {
                     if (!is_coinsview_empty(chainstate)) {
                         uiInterface.InitMessage(_("Verifying blocks...").translated);
@@ -2583,24 +2441,7 @@ bool AppInitMain(const CoreContext& context, NodeContext& node, interfaces::Bloc
             }
         } while(false);
 
-        if (retry_load_with_recovery && !ShutdownRequested()) {
-            continue;
-        }
-
         if (!fLoaded && !ShutdownRequested()) {
-            if (!attempted_block_database_recovery && IsAutomaticBlockRecoveryError(strLoadError) && CanAutoRecoverBlockDatabase(node)) {
-                bilingual_str recovery_warning;
-                if (RewindBlockDatabase(node, chainparams, AUTO_BLOCK_RECOVERY_DEPTH, strLoadError.original, recovery_warning)) {
-                    InitWarning(recovery_warning);
-                    attempted_block_database_recovery = true;
-                    recover_from_unclean_shutdown = false;
-                    continue;
-                }
-                if (!recovery_warning.empty()) {
-                    LogPrintf("%s\n", recovery_warning.original);
-                }
-            }
-
             // first suggest a reindex
             if (!fReset) {
                 bool fRet = uiInterface.ThreadSafeQuestion(

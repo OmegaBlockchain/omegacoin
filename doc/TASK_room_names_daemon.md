@@ -387,8 +387,31 @@ needs `-reindex-chainstate`. In production: a power cut during the restart
 after a power cut. The node also hung for 8 minutes in shutdown after the
 failed start ("Waiting for HTTP event thread to exit") while the test's
 RPC client held a connection. Check: a scratch copy of the test that
-deletes the marker before each restart (so no rewind) passes 2 of 2. Not fixed;
-awaiting Rob.
+deletes the marker before each restart (so no rewind) passes 2 of 2.
+
+Fix (Rob, option A): both rewind triggers removed (unclean-shutdown marker
+with its file and start-up warning, and the load-error path), the rest of
+`e60dc000c` kept; `ReplayBlocks` finishes interrupted flushes as in Bitcoin
+and Dash. Checked first on regtest, default `-dbcache`: on-disk tip 150
+(forced flush), 10 more blocks in memory, `kill -9`, restart: the rewind
+ran (150 to 130) without writing coins, and the reload found tip 150 again.
+So with the default cache it never reached disk; with a small `-dbcache`
+(the test uses 4 MiB) each `DisconnectTip` flushed. Later, not now: Dash
+#5477 (`ReplayBlocks` rollback with evodb and the extra indexes).
+Acceptance: `feature_dbcrash` 3 of 3; `feature_reindex`, `feature_abortnode`,
+`feature_room_names_crash` and `feature_room_index_prune` pass.
+
+Full runs at 594e3ea8f (before this fix): functional `--extended` 27 fail
+(36 at bae161c5f), per-file unit 13 of 114 fail (16 of 113 before). No
+regression: `feature_llmq_is_cl_conflicts` failed once in the suite (the
+intermittent failure above) and then passed 5 of 5 alone.
+`feature_room_names_crash` failed in the suite only because the test was
+edited for this fix during the run; as committed it passes.
+
+Later item: after a failed start, shutdown hung 8 minutes at "Waiting for
+HTTP event thread to exit" while an RPC client (the test) held a connection
+open; it ended when the test closed it. Likely the libevent loop waiting
+on that connection; not yet investigated.
 
 `validation_chainstate_tests` segfault: fixed (Rob's item 3).
 `BlockManager::FlushBlockFile` returns when `m_blockfile_info` is empty

@@ -60,6 +60,7 @@
 
 #include <llmq/instantsend.h>
 #include <llmq/chainlocks.h>
+#include <llmq/utils.h>
 
 #include <statsd_client.h>
 
@@ -157,6 +158,43 @@ CBlockPolicyEstimator feeEstimator;
 
 // Internal stuff
 namespace {
+
+//! Restores bls::bls_legacy_scheme on scope exit unless Commit() is called.
+//!
+//! `enter` establishes the scheme for the scope (ProcessSpecialTxsInBlock only
+//! ever switches legacy->basic). Only used for replaying blocks at startup.
+class ScopedBLSLegacyScheme
+{
+public:
+    ScopedBLSLegacyScheme() noexcept :
+        m_saved(bls::bls_legacy_scheme.load())
+    {
+    }
+    explicit ScopedBLSLegacyScheme(bool enter) noexcept :
+        m_saved(bls::bls_legacy_scheme.load())
+    {
+        if (enter != m_saved) {
+            bls::bls_legacy_scheme.store(enter);
+            LogPrintf("ScopedBLSLegacyScheme: entered bls_legacy_scheme=%d\n", enter);
+        }
+    }
+    ~ScopedBLSLegacyScheme() noexcept
+    {
+        if (!m_committed && m_saved != bls::bls_legacy_scheme.load()) {
+            bls::bls_legacy_scheme.store(m_saved);
+            LogPrintf("ScopedBLSLegacyScheme: reverted bls_legacy_scheme=%d\n", m_saved);
+        }
+    }
+
+    ScopedBLSLegacyScheme(const ScopedBLSLegacyScheme&) = delete;
+    ScopedBLSLegacyScheme& operator=(const ScopedBLSLegacyScheme&) = delete;
+
+    void Commit() noexcept { m_committed = true; }
+
+private:
+    const bool m_saved;
+    bool m_committed{false};
+};
     CBlockIndex* pindexBestInvalid = nullptr;
 } // anon namespace
 
@@ -4461,6 +4499,8 @@ bool CChainState::RollforwardBlock(const CBlockIndex* pindex, CCoinsViewCache& i
 
     // MUST process special txes before updating UTXO to ensure consistency between mempool and block processing
     CValidationState state;
+    // Use the scheme ConnectBlock used for this block instead of whatever replay inherited
+    ScopedBLSLegacyScheme bls_scheme_guard{!llmq::utils::IsV19Active(pindex->pprev)};
     if (!ProcessSpecialTxsInBlock(block, pindex, *m_quorum_block_processor, state, inputs, false /*fJustCheck*/, false /*fScriptChecks*/)) {
         return error("RollforwardBlock(DASH): ProcessSpecialTxsInBlock for block %s failed with %s",
             pindex->GetBlockHash().ToString(), FormatStateMessage(state));
@@ -4542,6 +4582,11 @@ bool CChainState::ReplayBlocks(const CChainParams& params)
         const CBlockIndex* pindex = pindexNew->GetAncestor(nHeight);
         LogPrintf("Rolling forward %s (%i)\n", pindex->GetBlockHash().ToString(), nHeight);
         uiInterface.ShowProgress(_("Replaying blocks...").translated, (int) ((nHeight - nForkHeight) * 100.0 / (pindexNew->nHeight - nForkHeight)) , false);
+        // Special transaction and quorum commitment checks read the chain, which
+        // LoadChainTip() has not set yet; give them the view ConnectBlock had.
+        // Stopping at the parent also keeps LoadChainTip() from skipping its
+        // candidate pruning.
+        m_chain.SetTip(Assert(pindex->pprev));
         if (!RollforwardBlock(pindex, cache, params)) return false;
     }
 

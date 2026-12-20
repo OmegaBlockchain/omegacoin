@@ -860,6 +860,79 @@ BOOST_AUTO_TEST_CASE(non_room_transactions_are_ignored)
 }
 
 // ---------------------------------------------------------------------------
+// Transactions waiting in the mempool
+// ---------------------------------------------------------------------------
+
+BOOST_AUTO_TEST_CASE(waiting_transaction_update)
+{
+    const int h = 500;
+    const NameRecord rec = Owned("london", alice, h);
+    const int renew = h + LEASE - WINDOW; // first height a renewal counts
+    const auto blocks = [&](const RoomTx& t, int next) {
+        return ChangesOutcome(TxKind::UPDATE, *t.tx, t.spent, next, p, rec);
+    };
+    for (int next : {h + 1, renew, h + LEASE, h + LEASE + GRACE - 1}) {
+        // Anybody can send these, and they change nothing.
+        BOOST_CHECK(!blocks(Reg("london", bob, 0), next));
+        BOOST_CHECK(!blocks(Reg("London", bob, FEE), next));
+        BOOST_CHECK(!blocks(Upd("london", bob, bob), next));
+        BOOST_CHECK(!blocks(Upd("london", bob, bob, FEE), next));
+        // A P2SH output that pushes the owner's key proves nothing.
+        BOOST_CHECK(!blocks(MakeRaw(NameScript("london"), bob, {}, {GetScriptForDestination(ScriptHash(P2PKH(alice)))}), next));
+
+        BOOST_CHECK(blocks(Adm("london", bob), next));
+        BOOST_CHECK(blocks(Adm("LONDON", alice), next));
+        // Only the owner can send these: a second renewal would pay its fee for nothing,
+        // and after a transfer the sender is no longer the owner.
+        BOOST_CHECK(blocks(Upd("london", alice, alice, FEE), next));
+        BOOST_CHECK(blocks(Upd("london", alice, bob), next));
+        BOOST_CHECK(blocks(Upd("london", alice, alice), next));
+    }
+}
+
+BOOST_AUTO_TEST_CASE(waiting_transaction_registration)
+{
+    const int h = 500;
+    const NameRecord lapsed = Owned("london", alice, h);
+    const int free = h + LEASE + GRACE;
+    const auto blocks = [&](const RoomTx& t, int next, const std::optional<NameRecord>& rec) {
+        return ChangesOutcome(TxKind::REGISTER, *t.tx, t.spent, next, p, rec);
+    };
+    for (const std::optional<NameRecord>& rec : {std::optional<NameRecord>{}, std::optional<NameRecord>{lapsed}}) {
+        BOOST_CHECK(blocks(Reg("London", bob), free, rec));
+        BOOST_CHECK(blocks(Reg("london", bob, FEE + 1), free, rec));
+        BOOST_CHECK(blocks(Upd("london", alice, alice, FEE), free, rec)); // pays the fee: a registration like any other
+        BOOST_CHECK(blocks(Adm("london", bob), free, rec));
+
+        BOOST_CHECK(!blocks(Reg("london", bob, 0), free, rec));
+        BOOST_CHECK(!blocks(Reg("london", bob, FEE - 1), free, rec));
+        BOOST_CHECK(!blocks(MakeRaw(NameScript("london"), bob, {FEE / 2, FEE / 2}, {P2PKH(funder)}), free, rec));
+        const CScript elsewhere = P2PKH(carol);
+        BOOST_CHECK(!blocks(MakeRaw(NameScript("london"), bob, {FEE}, {P2PKH(funder)}, 2, 31, &elsewhere), free, rec));
+        BOOST_CHECK(!blocks(Upd("london", alice, alice), free, rec));
+        BOOST_CHECK(!blocks(MakeRaw(CScript(), bob, {FEE}, {P2PKH(funder)}), free, rec));
+    }
+    // Before activation nothing takes effect.
+    BOOST_CHECK(!blocks(Reg("london", bob), ACTIVATION - 1, std::nullopt));
+    BOOST_CHECK(blocks(Reg("london", bob), ACTIVATION, std::nullopt));
+}
+
+BOOST_AUTO_TEST_CASE(waiting_transaction_admin_override)
+{
+    const int h = 500;
+    const NameRecord rec = Owned("london", alice, h);
+    const auto blocks = [&](const RoomTx& t) {
+        return ChangesOutcome(TxKind::ADMIN, *t.tx, t.spent, h + 1, p, rec);
+    };
+    // An override applies in every state, so only another override can undo it.
+    BOOST_CHECK(blocks(Adm("london", bob)));
+    BOOST_CHECK(!blocks(Reg("london", bob)));
+    BOOST_CHECK(!blocks(Reg("london", bob, 0)));
+    BOOST_CHECK(!blocks(Upd("london", alice, bob)));
+    BOOST_CHECK(!blocks(Upd("london", alice, alice, FEE)));
+}
+
+// ---------------------------------------------------------------------------
 // Rewind: connect then disconnect; records equal the snapshot byte for byte
 // ---------------------------------------------------------------------------
 

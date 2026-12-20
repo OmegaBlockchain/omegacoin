@@ -17,6 +17,7 @@ from DIP0003Height (432 on regtest).
   signrawtransactionwithkey;
 - a reorg across a registration and a renewal: both nodes agree;
 - owner coins stay out of automatic coin selection and owner keys out of SMSG;
+- which waiting mempool transactions stop the name RPCs, and which do not;
 - smsglistnames paging and filters, smsglistrooms include_updates;
 - 100 registrations from one wallet against the mempool chain limit, with
   and without pre-split coins (reported in the log).
@@ -102,6 +103,7 @@ class RoomNamesTest(BitcoinTestFramework):
         self.test_lists()
         self.test_batch()
         self.test_chain_changed()
+        self.test_waiting_transactions()
 
     def register_during_delay(self, name, change_chain):
         """smsgregistername on node 0 (started with -smsgnamesenddelay), with
@@ -366,6 +368,85 @@ class RoomNamesTest(BitcoinTestFramework):
         info = self.same_on_both("paris")
         assert_equal((info["owner_pubkey"], info["room_txid"], info["flags"], info["retention_days"]), (owner, txid, 2, 14))
         assert_equal(n0.smsggetroominfo(self.paris)["owns_name"], False)
+
+    def test_waiting_transactions(self):
+        """Only a transaction that would change the outcome stops a name RPC."""
+        n0, n1 = self.nodes[0], self.nodes[1]
+        self.log.info("Waiting transactions: junk is ignored, real conflicts block")
+        ms = n0.createmultisig(2, ADMIN_PUBKEYS)
+        wifs = [regtest_wif("omega regtest room names admin %d" % i) for i in (1, 2)]
+        waiting = "already in the mempool"
+
+        def junk(name):
+            """A room transaction with that name that pays no name fee, from somebody else."""
+            txid = n1.smsgcreateroom(name)["txid"]
+            self.sync_mempools(self.nodes[:2])
+            return txid
+
+        def sign(admin):
+            signed = {"hex": admin["hex"]}
+            for wif in wifs:
+                signed = n1.signrawtransactionwithkey(signed["hex"], [wif], admin["prevtxs"])
+            assert_equal(signed["complete"], True)
+            return signed["hex"]
+
+        # Registration of a free name. The second one spends an unconfirmed coin.
+        spam = junk("oslo")
+        confirmed = [{"txid": c["txid"], "vout": c["vout"]} for c in n1.listunspent(1)]
+        n1.lockunspent(False, confirmed)
+        chained = junk("oslo")
+        n1.lockunspent(True, confirmed)
+        assert any(i["txid"] in n0.getrawmempool() for i in n0.getrawtransaction(chained, True)["vin"])
+        r = n0.smsgregistername("Oslo")
+        assert spam in n0.getrawmempool()
+        self.sync_mempools(self.nodes[:2])
+        assert_raises_rpc_error(-8, waiting, n1.smsgregistername, "oslo")  # a valid rival
+        self.mine(n0)
+        assert_equal(self.same_on_both("oslo")["room_txid"], r["txid"])
+        assert_equal(n0.smsggetroominfo(spam)["owns_name"], False)
+
+        # Renewal and settings.
+        info = n0.smsgnameinfo("oslo")
+        junk("oslo")
+        n0.smsgupdatename("oslo", {"flags": 3})
+        self.mine(n0)
+        assert_equal(self.same_on_both("oslo")["flags"], 3)
+        self.mine_until(info["renew_window_start"])
+        junk("oslo")
+        junk("OSLO")
+        r = n0.smsgupdatename("oslo", {"renew": True})
+        # The owner's own renewal still waits: another one would pay for nothing.
+        assert_raises_rpc_error(-8, waiting, n0.smsgupdatename, "oslo", {"renew": True})
+        assert_raises_rpc_error(-8, waiting, n0.smsgupdatename, "oslo", {"flags": 1})
+        self.mine(n0)
+        after = self.same_on_both("oslo")
+        assert_equal((after["expiry"], after["flags"]), (info["expiry"] + LEASE, 3))
+        assert_equal(n0.smsggetroominfo(r["txid"])["kind"], "update")
+
+        # Junk does not stop an override; a waiting override stops everything.
+        junk("oslo")
+        override = sign(n0.smsgadminname("Oslo", self.pubkey(n1)))
+        n0.sendrawtransaction(override)
+        assert_raises_rpc_error(-8, waiting, n0.smsgupdatename, "oslo", {"flags": 1})
+        assert_raises_rpc_error(-8, waiting, n0.smsgadminname, "oslo", self.pubkey(n0))
+        self.mine(n0)
+        assert self.same_on_both("oslo")["owner_pubkey"] != info["owner_pubkey"]
+
+        # An override of a free name, and one that spends an unconfirmed admin coin.
+        r = n0.smsgadminname("Bergen", self.pubkey(n1))
+        funding = n0.sendtoaddress(ms["address"], r["prevtxs"][0]["amount"])
+        vout = [o["n"] for o in n0.getrawtransaction(funding, True)["vout"] if o["scriptPubKey"]["hex"] == r["prevtxs"][0]["scriptPubKey"]][0]
+
+        def outpoint(txid, n):
+            return bytes.fromhex(txid)[::-1].hex() + n.to_bytes(4, "little").hex()
+        old = outpoint(r["prevtxs"][0]["txid"], r["prevtxs"][0]["vout"])
+        assert_equal(r["hex"].count(old), 1)
+        r["hex"] = r["hex"].replace(old, outpoint(funding, vout))
+        r["prevtxs"][0].update(txid=funding, vout=vout)
+        n0.sendrawtransaction(sign(r))
+        assert_raises_rpc_error(-8, waiting, n0.smsgregistername, "bergen")
+        self.mine(n0)
+        assert_equal(self.same_on_both("bergen")["state"], "owned")
 
     def test_reorg(self):
         n0, n1 = self.nodes[0], self.nodes[1]

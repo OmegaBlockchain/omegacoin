@@ -163,6 +163,25 @@ std::optional<std::string> NameOfTx(const CTransaction& tx);
 ApplyResult ApplyTx(const CTransaction& tx, const std::vector<CTxOut>& spent, int h,
                     const Params& params, std::optional<NameRecord>& rec);
 
+/**
+ * Whether a transaction waiting in the mempool, if mined first, would change
+ * the outcome of a name transaction about to be built. Anybody can send a room
+ * transaction with any name for a small network fee, so only those that take
+ * effect under the index rules count.
+ *
+ * @param planned  what is about to be built: REGISTER, UPDATE or ADMIN.
+ *                 REGISTER: a registration that meets every rule, or an override.
+ *                 UPDATE: an override, or another update by the owner (nobody
+ *                 else can send one): a second renewal would pay for nothing.
+ *                 ADMIN: another override.
+ * @param waiting  a type 8 transaction with the same normalised name.
+ * @param spent    the outputs it spends, spent[i] for waiting.vin[i].
+ * @param next     the height of the next block.
+ * @param rec      the current record of the name, or nullopt.
+ */
+bool ChangesOutcome(TxKind planned, const CTransaction& waiting, const std::vector<CTxOut>& spent,
+                    int next, const Params& params, std::optional<NameRecord> rec);
+
 /** All name records, keyed by normalised name. */
 using NameMap = std::map<std::string, NameRecord>;
 

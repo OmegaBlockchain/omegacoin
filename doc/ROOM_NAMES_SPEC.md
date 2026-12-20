@@ -256,6 +256,16 @@ initial block download, knows a header with more work than its tip, has no
 peers, or has its name index below the tip. Clients that build their own
 transactions apply the same checks.
 
+A transaction waiting in the mempool stops a new one only if, mined first, it
+would change the outcome. Anybody can send a room transaction with any name
+for a small network fee, so all others are ignored:
+
+| About to be sent | Stopped by |
+|------------------|------------|
+| Registration of a free name | A registration that meets every rule of §3, including the fee; an admin override |
+| Owner update or renewal | An admin override; an update by the owner that is still waiting (only the owner can send one, and a second renewal would pay for nothing) |
+| Admin override | Another admin override |
+
 ### 9.2 Old software
 
 Nodes and apps without this index see each update as a separate room. All
@@ -338,7 +348,7 @@ The LDNOOBW part is CC BY 4.0: keep the attribution in a NOTICE file.
 |----|-------------|
 | GW-01 | Run the new omegad, unpruned (so that an index rebuild always works); answer name queries from `smsgnameinfo` / `smsglistnames`. Never compute name state independently. |
 | GW-02 | Directory and search apply §2.4 display and §10 screening. |
-| GW-03 | API: name lookup, availability check (tip plus mempool), directory with paging. |
+| GW-03 | API: name lookup, availability check (tip plus mempool, by the rule of §9.1), directory with paging. |
 | GW-04 | IWF and proscribed lists are applied on the gateway only (§10.3). |
 | GW-05 | Upgrade before `nRoomNamesHeight`. |
 | GW-06 | For a room that owns its name, serve owner key, flags and retention from the name index (RN-24), and filter the directory by those flags. |
@@ -486,8 +496,9 @@ as owner.
 3. Every input of the buyer is signed with `SIGHASH_ALL`, unspent in the chain and the
    mempool, and has the amount the offer was built with. Price, owner coin, change and
    network fee are checked against the listing and these amounts again.
-4. The name is still `owned` by its key, input 0 is still unspent, and no other
-   transaction for the name is in the mempool.
+4. The name is still `owned` by its key, input 0 is still unspent (mempool included), and
+   no admin override for the name is in the mempool. Other transactions with the name
+   change nothing and do not stop a sale (§9.1).
 
 Then it signs, runs `testmempoolaccept` and broadcasts in one step. **It never sends
 anyone something it has signed.** The name counts as sold after 6 confirmations. If the

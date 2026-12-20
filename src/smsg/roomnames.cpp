@@ -248,6 +248,14 @@ ApplyResult ApplyTx(const CTransaction& tx, const std::vector<CTxOut>& spent, in
     return result;
 }
 
+bool ChangesOutcome(TxKind planned, const CTransaction& waiting, const std::vector<CTxOut>& spent,
+                    int next, const Params& params, std::optional<NameRecord> rec)
+{
+    const TxKind kind = ApplyTx(waiting, spent, next, params, rec).kind;
+    if (planned == TxKind::ADMIN) return kind == TxKind::ADMIN;
+    return kind != TxKind::PLAIN;
+}
+
 std::set<std::string> NamesInBlock(const std::vector<CTransactionRef>& vtx)
 {
     std::set<std::string> names;

@@ -3507,16 +3507,35 @@ static UniValue smsglistnames(const JSONRPCRequest& request)
 
 #ifdef ENABLE_WALLET
 
-/** Refuse if any type 8 transaction in the mempool refers to the same name. */
-static void EnsureNameNotInMempool(const JSONRPCRequest& request, const std::string& normalised)
+/**
+ * Refuse if a transaction in the mempool would, mined first, change the outcome
+ * of the planned one (roomnames::ChangesOutcome). Others with the same name are
+ * ignored: they cost next to nothing, so they must not hold up an owner.
+ */
+static void EnsureNoConflictInMempool(const JSONRPCRequest& request, const std::string& normalised, roomnames::TxKind planned,
+                                      const std::optional<roomnames::NameRecord>& rec, int next)
 {
     const CTxMemPool& mempool = EnsureMemPool(request.context);
-    LOCK(mempool.cs);
+    LOCK2(cs_main, mempool.cs);
+    const CCoinsViewMemPool view(&::ChainstateActive().CoinsTip(), mempool);
     for (const auto& entry : mempool.mapTx) {
         const CTransaction& tx = entry.GetTx();
         if (tx.nVersion != 3 || tx.nType != TRANSACTION_SMSG_ROOM) continue;
         const std::optional<std::string> name = roomnames::NameOfTx(tx);
-        if (name && *name == normalised) {
+        if (!name || *name != normalised) continue;
+
+        std::vector<CTxOut> spent;
+        spent.reserve(tx.vin.size());
+        bool conflict = false;
+        for (const CTxIn& in : tx.vin) {
+            Coin coin;
+            if (!view.GetCoin(in.prevout, coin)) {
+                conflict = true; // cannot happen for a mempool transaction; if it does, do not guess
+                break;
+            }
+            spent.push_back(coin.out);
+        }
+        if (conflict || roomnames::ChangesOutcome(planned, tx, spent, next, Params().RoomNames(), rec)) {
             throw JSONRPCError(RPC_INVALID_PARAMETER,
                 strprintf("Transaction %s for this name is already in the mempool; wait for it to confirm.", tx.GetHash().GetHex()));
         }
@@ -3699,7 +3718,7 @@ static UniValue smsgregistername(const JSONRPCRequest& request)
     if (state != roomnames::State::FREE) {
         throw JSONRPCError(RPC_INVALID_PARAMETER, strprintf("The name is not free (%s).", RoomNameStateName(state)));
     }
-    EnsureNameNotInMempool(request, normalised);
+    EnsureNoConflictInMempool(request, normalised, roomnames::TxKind::REGISTER, rec, next);
 
     EnsureWalletIsUnlocked(pwallet);
     CMutableTransaction mtx;
@@ -3844,7 +3863,7 @@ static UniValue smsgupdatename(const JSONRPCRequest& request)
     if (!renew && new_owner == current_owner && flags == rec->flags && retention == rec->retention_days) {
         throw JSONRPCError(RPC_INVALID_PARAMETER, "Nothing to update.");
     }
-    EnsureNameNotInMempool(request, normalised);
+    EnsureNoConflictInMempool(request, normalised, roomnames::TxKind::UPDATE, rec, next);
 
     EnsureWalletIsUnlocked(pwallet);
     CMutableTransaction mtx;
@@ -3969,7 +3988,7 @@ static UniValue smsgadminname(const JSONRPCRequest& request)
     if (params.adminScript.empty()) throw JSONRPCError(RPC_MISC_ERROR, "Room name admin overrides are not active on this network.");
     const uint32_t flags = !request.params[2].isNull() ? ParseRoomFlags(request.params[2]) : rec ? rec->flags : uint32_t(SMSG_ROOM_OPEN);
     const uint32_t retention = !request.params[3].isNull() ? ParseRetentionDays(request.params[3]) : rec ? rec->retention_days : 31;
-    EnsureNameNotInMempool(request, normalised);
+    EnsureNoConflictInMempool(request, normalised, roomnames::TxKind::ADMIN, rec, next);
 
     LOCK(pwallet->cs_wallet);
 

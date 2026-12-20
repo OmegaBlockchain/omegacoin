@@ -462,6 +462,9 @@ address of the buyer to `seller_address` and back:
   in one message, the buyer first joins the coins into one.
 * An offer lapses after 30 minutes and reserves nothing: the first valid
   `name_signed` wins. If a name is sold in the meantime, nothing is spent.
+* Both sides delete handled messages with `smsg <id> {"delete": true}`, never with
+  `smsgpurge`: a node that has purged messages may hold back its own new ones, because
+  peers with more messages of the same hour do not ask it for any.
 
 ### 15.4 What the buyer's app must check before signing
 
@@ -495,7 +498,9 @@ as owner.
 2. The unsigned transaction is byte for byte the one it offered.
 3. Every input of the buyer is signed with `SIGHASH_ALL`, unspent in the chain and the
    mempool, and has the amount the offer was built with. Price, owner coin, change and
-   network fee are checked against the listing and these amounts again.
+   network fee are checked against the listing and these amounts again. The signatures are
+   verified **before** the seller's wallet sees the transaction: the wallet would also sign
+   a coin of the seller's that the buyer has named as their own.
 4. The name is still `owned` by its key, input 0 is still unspent (mempool included), and
    no admin override for the name is in the mempool. Other transactions with the name
    change nothing and do not stop a sale (§9.1).

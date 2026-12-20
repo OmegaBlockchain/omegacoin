@@ -465,9 +465,10 @@ app refuses to sign unless all of these hold:
    **The app asks at least two gateways for checks 1 and 2** (GW-07), so that one dishonest
    gateway cannot sell a fake. Each must answer, be at most 2 blocks behind the other, and
    give the same owner key, expiry and owner coin. One missing or different answer: no
-   signature. The gateways should have different operators, because two gateways of one
-   operator count as one if that operator cheats. The app picks them; it never takes a
-   gateway address from a listing or an offer.
+   signature. For now the gateways are different servers at different hosting providers, so
+   that one broken-into server or provider is not enough; once independent gateways exist,
+   they have different operators. The app picks them; it never takes a gateway address from
+   a listing or an offer.
 3. The other inputs are exactly the coins from `name_buy`.
 4. The outputs are exactly those of §15.2: output 0 is this name, output 1 is at most the
    listed price, output 2 pays the new owner key, output 3 pays the change address.

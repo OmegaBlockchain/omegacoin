@@ -148,6 +148,18 @@ needed. The previous room keeps working, displayed with its suffix.
 Used for trademark disputes, for revoking abusive names (override to a key
 the admin holds), and for court orders.
 
+**Procedure** for a name that RoomService (RS) holds. An override that lands while a
+sale is being signed leaves a buyer who paid and got nothing (§15.6), so the name comes
+off sale first:
+
+1. Delist the name in RS. RS withdraws the listing and makes and completes no more
+   offers for it.
+2. Wait until RS shows no open offer and no unconfirmed transaction for the name.
+   If it was sold in the meantime, the override concerns the buyer: decide again.
+3. Only then sign the override with 2 of the 3 admin keys, and send it.
+4. Once it is confirmed, check the new owner with `smsgnameinfo`. RS reports the owner
+   change; confirm there that it was yours.
+
 
 6. Lease states
 ---------------
@@ -330,6 +342,7 @@ The LDNOOBW part is CC BY 4.0: keep the attribution in a NOTICE file.
 | GW-04 | IWF and proscribed lists are applied on the gateway only (§10.3). |
 | GW-05 | Upgrade before `nRoomNamesHeight`. |
 | GW-06 | For a room that owns its name, serve owner key, flags and retention from the name index (RN-24), and filter the directory by those flags. |
+| GW-07 | Offer what §15.4 needs: the `smsgnameinfo` answer for a name, and for an outpoint whether it is unspent, with its amount and `scriptPubKey` (`gettxout`, mempool included). Both with the block height and hash they refer to. |
 
 
 13. App requirements
@@ -445,10 +458,16 @@ address of the buyer to `seller_address` and back:
 **These checks are what protects the buyer's money.** Anyone can publish a listing, and
 a stolen message key can send an offer. A transaction whose input 0 is not the real
 owner coin is still a valid transaction: it pays the seller and transfers nothing. The
-app refuses to sign unless all of these hold, on a node that is in sync:
+app refuses to sign unless all of these hold:
 
 1. `smsgnameinfo` says the name is `owned`, with the listed `expiry_height` or a later one.
 2. Input 0 is unspent and its `scriptPubKey` is P2PKH of the `owner_pubkey` in that answer.
+   **The app asks at least two gateways for checks 1 and 2** (GW-07), so that one dishonest
+   gateway cannot sell a fake. Each must answer, be at most 2 blocks behind the other, and
+   give the same owner key, expiry and owner coin. One missing or different answer: no
+   signature. The gateways should have different operators, because two gateways of one
+   operator count as one if that operator cheats. The app picks them; it never takes a
+   gateway address from a listing or an offer.
 3. The other inputs are exactly the coins from `name_buy`.
 4. The outputs are exactly those of §15.2: output 0 is this name, output 1 is at most the
    listed price, output 2 pays the new owner key, output 3 pays the change address.

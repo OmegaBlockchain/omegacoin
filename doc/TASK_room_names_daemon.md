@@ -431,6 +431,17 @@ on that connection; not yet investigated.
 `BlockManager::FlushBlockFile` returns when `m_blockfile_info` is empty
 and asserts `m_last_blockfile` is in range, as Bitcoin Core does.
 
+### Release checklist
+
+Before the first name is sold (Rob, 19 December 2026):
+
+- [ ] Every gateway reads owner key, flags and retention of named rooms from
+      `smsgnameinfo` / `smsglistnames`, not from `smsglistrooms` / `smsggetroominfo`
+      (spec RN-24, GW-06).
+- [ ] The gateway's RPC allowlist (`internal/daemon/allowlist.go`) has `smsgnameinfo` and
+      `smsglistnames`, and `gettxout` for the owner coin check (spec GW-07).
+
+
 10. Decisions (Rob, review of steps 2 and 3, 17 December 2026)
 -------------------------------------------------------------
 

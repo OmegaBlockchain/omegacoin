@@ -509,9 +509,20 @@ Then it signs, runs `testmempoolaccept` and broadcasts in one step. **It never s
 anyone something it has signed.** The name counts as sold after 6 confirmations. If the
 buyer spends the coins elsewhere first, the transfer fails with the payment.
 
+**A dropped sale is made impossible.** Once broadcast, anybody may have a copy of the sale. When
+the seller gives up a sale that it has signed, it spends the owner coin back to its own owner key:
+
+* The name is still the seller's: an owner update that changes nothing (§4).
+* The name has another owner, for example after an override: an ordinary transaction. An update
+  by somebody who does not own the name would be a plain room (§4) and change nothing else.
+
+Once that is mined, no copy of the sale can be. If a copy is mined first, the sale is
+done after all, or the price has to be refunded (§15.6).
+
 ### 15.6 What remains
 
 An admin override (§5), or the lease and its grace ending, between the checks and the
 block would make the transaction a payment without a transfer. The seller does not sell
 a name with fewer than 1,440 blocks left on its lease (fewer on test networks, whose
-leases are short), and refunds the price by hand if an override ever hits that gap.
+leases are short), and refunds the price by hand if an override ever hits that gap. A sale
+that was still unconfirmed when the override was mined is dropped and made impossible (§15.5).

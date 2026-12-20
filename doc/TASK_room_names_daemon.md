@@ -431,6 +431,18 @@ on that connection; not yet investigated.
 `BlockManager::FlushBlockFile` returns when `m_blockfile_info` is empty
 and asserts `m_last_blockfile` is in range, as Bitcoin Core does.
 
+**`smsgpurge` silences a node** (daemon bug, found in RoomService phase 2D; its
+own task, after phase 2E, and **before the gateway implements takedowns**). In the
+bucket sync (`smessage.cpp`) a peer asks a node for the messages of an hour only if
+that node reports more active messages than the peer has, or as many with another
+hash. `smsgpurge` lowers that number. So a node that has purged a message may no
+longer pass on its own new messages of that hour to peers that still have it, and
+nothing tells anybody. A gateway that purges for a takedown would silence its own
+users for the rest of that hour. Seen on two real nodes: the node that purged had 7
+messages, 5 of them active, the other 6 of 6, and an answer never arrived. Likely
+fix: purged messages still count for the sync. Until then RoomService deletes from
+its inbox only, and nobody should use `smsgpurge` on a node that sends.
+
 ### Release checklist
 
 Before the first name is sold (Rob, 19 December 2026):
@@ -440,6 +452,7 @@ Before the first name is sold (Rob, 19 December 2026):
       (spec RN-24, GW-06).
 - [ ] The gateway's RPC allowlist (`internal/daemon/allowlist.go`) has `smsgnameinfo` and
       `smsglistnames`, and `gettxout` for the owner coin check (spec GW-07).
+- [ ] The `smsgpurge` bug above is fixed before any gateway uses it for takedowns.
 
 
 10. Decisions (Rob, review of steps 2 and 3, 17 December 2026)

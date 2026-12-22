@@ -492,6 +492,18 @@ The app signs only its own inputs, never pays for a name in any other way (whate
 message says), and shows the name as bought only when `smsgnameinfo` names the new key
 as owner.
 
+**After signing, the app locks the coins of that offer until the sale confirms or is dropped.**
+Until then nothing else may spend them: no payment, no other purchase, no joining of coins. A
+wallet that picks one of them for something else makes either the sale or the other payment fail.
+
+* The lock is written before `name_signed` is sent, and it survives a restart of the app.
+  `lockunspent` of omegad does not: it is set again at every start.
+* Confirmed: the transaction that spends the coins is in a block.
+* Dropped: the seller answered `name_refused` for this offer, or the offer has lapsed and at
+  least two gateways know no transaction that spends the coins, neither in the mempool nor in a block.
+* A lapsed offer is still signed: the seller could send it until one of its coins is spent. A buyer
+  who wants to be sure sends one of the coins to themselves.
+
 ### 15.5 What the seller must check before signing
 
 1. The offer is its own, has not lapsed, and the listing is still live.

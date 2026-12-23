@@ -518,7 +518,7 @@ wallet that picks one of them for something else makes either the sale or the ot
    change nothing and do not stop a sale (§9.1).
 
 Then it signs, runs `testmempoolaccept` and broadcasts in one step. **It never sends
-anyone something it has signed.** The name counts as sold after 6 confirmations. If the
+anyone something it has signed.** The name counts as sold once the sale is final (§16). If the
 buyer spends the coins elsewhere first, the transfer fails with the payment.
 
 **A dropped sale is made impossible.** Once broadcast, anybody may have a copy of the sale. When
@@ -538,3 +538,38 @@ block would make the transaction a payment without a transfer. The seller does n
 a name with fewer than 1,440 blocks left on its lease (fewer on test networks, whose
 leases are short), and refunds the price by hand if an override ever hits that gap. A sale
 that was still unconfirmed when the override was mined is dropped and made impossible (§15.5).
+
+
+16. RoomService: finality, lost names, reorganisations
+-------------------------------------------------------
+
+Omega is mined with X11, which ASICs can out-mine: anyone with enough of them can undo
+any number of blocks. Only a ChainLock stops that.
+
+**Final.** While ChainLocks are on (`SPORK_19_CHAINLOCKS_ENABLED` active), a transaction of RS
+(registration, renewal, split, sale, void) is final only once its block is ChainLocked; no
+depth is enough, and an InstantSend lock does not count. RS's `final_depth` (default 6)
+counts only while spork 19 is off. Until a transaction is final, RS does not count its effect:
+a name is not RS's, a sale is not done. A conflict (the coins spent by another transaction)
+is final in the same way, once the block that holds that transaction is final.
+
+**The best ChainLock falls behind.** If it is more than 5 blocks behind the tip, or there is
+none, RS raises the alert `chainlock_lag` and nothing new becomes final until it has caught
+up. RS's node may be cut off from the masternodes, on a chain that will lose. Sending does
+not wait: registrations, renewals, splits and voids go out as usual. `rs check` shows
+spork 19 and how far the best ChainLock is behind the tip.
+
+`final_depth` keeps its other two uses: renewals start that many blocks into the renewal
+window, and a name is not listed for sale with less than that margin left on its lease.
+
+**Lost names.** When a name that RS is registering turns out to belong to someone else, after
+a reorganisation or otherwise, RS raises the alert `race_lost` at once and marks the name lost;
+it does not wait until its own registration is mined. That transaction is left alone: if it is
+mined, its name fee goes to the budget and it makes a room `<name>#…` (§2.4), as with any lost
+race. If a reorganisation later gives the name to RS after all, RS takes it back.
+
+**Reorganisations.** After a reorganisation RS sends its own transactions that are in no block
+again at once with `sendrawtransaction`, parents first, leaving out registrations and renewals
+of names that someone else now has. omegad puts them back in its mempool but passes them on only
+when its wallet resends them, much later; for a transaction in the mempool `sendrawtransaction`
+relays it again. Otherwise no other node would have them, and a rival could take the names meanwhile.
